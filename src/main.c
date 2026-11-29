@@ -179,9 +179,18 @@ static int load_config(const struct cli *cli, int diagnostic, struct mn_cfg *cfg
 
 static int acquire_lock(const char *path)
 {
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd;
+
+    /* The lock file is created by us inside the runtime directory; a symlink at this
+       path has no legitimate use and is refused (§03 fail-closed posture). O_NOFOLLOW
+       makes open(2) fail with ELOOP for a final symbolic link, dangling or not, also
+       when O_CREAT is given (measured on Linux 6.12). */
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
-        mn_log(MN_LOG_ERROR, "lock_open_failed path=%s errno=%d", path, errno);
+        if (errno == ELOOP)
+            mn_log(MN_LOG_ERROR, "lock_symlink_rejected path=%s", path);
+        else
+            mn_log(MN_LOG_ERROR, "lock_open_failed path=%s errno=%d", path, errno);
         return -1;
     }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -523,6 +532,7 @@ static int do_daemon(struct app *a, int once, int dry_run)
     fds[2].fd = sigfd;           fds[2].events = POLLIN;
 
     for (;;) {
+        int ran_cycle = 0;
         int64_t now;
         fds[0].revents = fds[1].revents = fds[2].revents = 0;
         now = mn_now_ms();
@@ -539,7 +549,13 @@ static int do_daemon(struct app *a, int once, int dry_run)
         }
         if (rc == 0) continue;
 
-        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        /* §05.2: a POLLERR on the netlink socket is not fatal. netlink_overrun()
+           sets sk_err=ENOBUFS and wakes the poller when the receive queue overflowed;
+           the error is sticky until recvmsg() reports it, so the socket is drained
+           below and the ENOBUFS path turns it into `overflow` (= full-dump resync).
+           Only an unusable descriptor (POLLHUP/POLLNVAL) and a drain error other than
+           ENOBUFS are fatal. */
+        if (fds[0].revents & (POLLHUP | POLLNVAL)) {
             mn_log(MN_LOG_ERROR, "netlink_poll_failed revents=0x%x", fds[0].revents);
             exit_code = 1;
             break;
@@ -562,49 +578,31 @@ static int do_daemon(struct app *a, int once, int dry_run)
             do {
                 n = read(sigfd, &si, sizeof(si));
             } while (n < 0 && errno == EINTR);
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 mn_log(MN_LOG_ERROR, "signalfd_read_failed errno=%d", errno);
                 exit_code = 1;
                 break;
             }
-            if (n != (ssize_t)sizeof(si)) {
+            if (n >= 0 && n != (ssize_t)sizeof(si)) {
                 mn_log(MN_LOG_ERROR, "signalfd_short_read bytes=%ld", (long)n);
                 exit_code = 1;
                 break;
             }
-            if (si.ssi_signo == SIGHUP) {
-                /* §05.1 only defines SIGTERM/SIGINT as exit signals. */
+            if (n == (ssize_t)sizeof(si)) {
+                if (si.ssi_signo != SIGHUP) {
+                    mn_log(MN_LOG_INFO, "stop signal=%d exiting=0", (int)si.ssi_signo);
+                    break;
+                }
+                /* §05.1 only defines SIGTERM/SIGINT as exit signals. A SIGHUP is
+                   logged and deliberately falls through: it must not skip the timer
+                   and netlink branches of this wake-up (§05.3). */
                 mn_log(MN_LOG_WARN, "sighup_ignored hint=no_reload");
-                continue;
-            }
-            mn_log(MN_LOG_INFO, "stop signal=%d exiting=0", (int)si.ssi_signo);
-            break;
-        }
-
-        if (fds[0].revents & POLLIN) {
-            int overflow = 0, carrier = 0, drained;
-
-            drained = mn_nl_drain_filtered(&a->nl, &a->cfg.detect, &overflow,
-                                           &carrier, err, sizeof(err));
-            if (drained < 0) {
-                mn_log(MN_LOG_ERROR, "netlink_drain_failed err=E_CFG detail=\"%s\"", err);
-                exit_code = 1;
-                break;
-            }
-            if (overflow) {
-                mn_debounce_clear(&deb);
-                a->pending_carrier = 0;
-                rc = app_cycle(a, "event", &fail);
-            } else if (drained > 0) {
-                if (carrier) a->pending_carrier = 1;
-                mn_debounce_event(&deb, mn_now_ms(), a->cfg.core.debounce_ms,
-                                  10 * a->cfg.core.debounce_ms);
-                continue;
-            } else {
-                continue;
             }
         }
+
+        /* §05.3: timers are serviced before the netlink socket. Draining netlink
+           first and jumping back to ppoll() would let a sustained event storm
+           starve the debounce hard cap, the retry timer and the fallback timer. */
         if (fds[1].revents & POLLIN) {
             uint64_t expiries;
             ssize_t n;
@@ -614,14 +612,16 @@ static int do_daemon(struct app *a, int once, int dry_run)
             do {
                 n = read(tfd, &expiries, sizeof(expiries));
             } while (n < 0 && errno == EINTR);
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 mn_log(MN_LOG_ERROR, "timerfd_read_failed errno=%d", errno);
                 exit_code = 1;
                 break;
             }
             now = mn_now_ms();
-            if (mn_debounce_due(&deb, now)) {
+            if (n != (ssize_t)sizeof(expiries)) {
+                /* EAGAIN: the timer had been re-armed before this wake-up, so nothing
+                   is due and no retry/fallback branch may run (fall through to netlink). */
+            } else if (mn_debounce_due(&deb, now)) {
                 int had_carrier = a->pending_carrier;
                 a->pending_carrier = 0;
                 mn_debounce_clear(&deb);
@@ -636,9 +636,10 @@ static int do_daemon(struct app *a, int once, int dry_run)
                         struct local_snap cur_snap;
                         app_capture_local_snap(a, ev_addrs, &cur_snap);
                         if (local_snap_equal(&a->last_local_snap, &cur_snap)) {
-                            free(ev_addrs);
+                            /* No cycle and no change to retry/fallback/backoff; the
+                               netlink socket is still drained below (§05.3). */
                             mn_log(MN_LOG_DEBUG, "cycle skip reason=no_local_addr_change");
-                            continue;
+                            reason = NULL;
                         }
                     } else {
                         free(ev_addrs);
@@ -655,13 +656,42 @@ static int do_daemon(struct app *a, int once, int dry_run)
                 fallback_due = (a->cfg.core.interval_fallback > 0)
                              ? now + (int64_t)a->cfg.core.interval_fallback * 1000 : INT64_MAX;
             }
-            if (!reason) {
-                free(ev_addrs);
-                continue;
+            if (reason) {
+                rc = app_cycle_run(a, reason, ev_addrs, &fail);
+                ran_cycle = 1;
             }
-            rc = app_cycle_run(a, reason, ev_addrs, &fail);
             free(ev_addrs);
         }
+
+        if (fds[0].revents & (POLLIN | POLLERR)) {
+            int overflow = 0, carrier = 0, drained;
+
+            if (fds[0].revents & POLLERR)
+                mn_log(MN_LOG_DEBUG, "netlink_pollerr revents=0x%x draining=1",
+                       fds[0].revents);
+            drained = mn_nl_drain_filtered(&a->nl, &a->cfg.detect, &overflow,
+                                           &carrier, err, sizeof(err));
+            if (drained < 0) {
+                mn_log(MN_LOG_ERROR, "netlink_drain_failed err=E_CFG detail=\"%s\"", err);
+                exit_code = 1;
+                break;
+            }
+            if (overflow) {
+                /* §05.2: events were lost, so every incremental assumption is
+                   void: drop the pending window and resync from a full dump. */
+                mn_debounce_clear(&deb);
+                a->pending_carrier = 0;
+                rc = app_cycle(a, "event", &fail);
+                ran_cycle = 1;
+            } else if (drained > 0) {
+                if (carrier) a->pending_carrier = 1;
+                mn_debounce_event(&deb, mn_now_ms(), a->cfg.core.debounce_ms,
+                                  10 * a->cfg.core.debounce_ms);
+            }
+        }
+
+        if (!ran_cycle)
+            continue;
 
         if (rc < 0) rc = 1;
         schedule_next(a, fail, mn_now_ms(), &backoff_idx, &retry_due, &retry_active);

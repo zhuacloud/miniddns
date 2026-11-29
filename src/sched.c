@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <string.h>
 #include <time.h>
 
@@ -96,6 +97,18 @@ static int month_index(const char *s)
     return 0;
 }
 
+/* Days in a month, so that "31 Jun" is rejected instead of silently rolling over
+   into July. */
+static int days_in_month(int year, int month)
+{
+    static const unsigned char dm[12] = { 31, 28, 31, 30, 31, 30,
+                                          31, 31, 30, 31, 30, 31 };
+    if (month < 1 || month > 12) return 0;
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0))
+        return 29;
+    return (int)dm[month - 1];
+}
+
 int mn_retry_after_seconds(const char *value, time_t now)
 {
     char *end;
@@ -108,22 +121,38 @@ int mn_retry_after_seconds(const char *value, time_t now)
         if (v > 86400) v = 86400;
         return (int)v;
     }
-    /* HTTP-date, e.g. "Sun, 06 Nov 1994 08:49:37 GMT" (also RFC850/RFC1123) */
+    /* HTTP-date, e.g. "Sun, 06 Nov 1994 08:49:37 GMT": only the RFC 1123 form with a
+       four-digit year is recognised. The obsolete RFC 850 and asctime spellings do not
+       match and fall through to -1. */
     {
         char wday[8] = {0}, mon[8] = {0}, tz[8] = {0};
-        int day = 0, year = 0, hh = 0, mm = 0, ss = 0, mi;
-        if (sscanf(value, "%3[A-Za-z], %d %3[A-Za-z] %d %d:%d:%d %3[A-Za-z]",
-                   wday, &day, mon, &year, &hh, &mm, &ss, tz) == 8) {
+        int day = 0, year = 0, hh = 0, mm = 0, ss = 0, mi, used = 0;
+        if (sscanf(value, "%3[A-Za-z], %d %3[A-Za-z] %d %d:%d:%d %7[A-Za-z]%n",
+                   wday, &day, mon, &year, &hh, &mm, &ss, tz, &used) == 8) {
+            const char *tail = value + used;
             int64_t target;
             mi = month_index(mon);
-            if (!mi || day < 1 || day > 31 || year < 1970) return -1;
-            if (year < 100) year += (year < 70 ? 2000 : 1900);
+            /* The delay is computed as wall-clock UTC. A date in another zone, a
+               trailing zone offset, an impossible day of month or a malformed time
+               would silently shift the retry; reject it instead of guessing. */
+            while (*tail == ' ' || *tail == '\t') tail++;
+            if (!mi || day < 1 || day > days_in_month(year, mi) ||
+                year < 1970 || year > 9999 ||
+                hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 ||
+                *tail != '\0')
+                return -1;
+            if (!(strcasecmp(tz, "GMT") == 0 || strcasecmp(tz, "UTC") == 0))
+                return -1;
             target = days_from_civil(year, (unsigned)mi, (unsigned)day) * 86400
                    + hh * 3600 + mm * 60 + ss;
-            v = (long)(target - (int64_t)now);
-            if (v < 1) v = 1;
-            if (v > 86400) v = 86400;
-            return (int)v;
+            {
+                /* 64-bit throughout: on 32-bit targets `long` would wrap for a
+                   far-future date and defeat the clamp below. */
+                int64_t secs = target - (int64_t)now;
+                if (secs < 1) secs = 1;
+                if (secs > 86400) secs = 86400;
+                return (int)secs;
+            }
         }
     }
     return -1;

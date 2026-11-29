@@ -357,16 +357,34 @@ static void nl_debug_addr_event(struct mn_nl *nl, const struct nlmsghdr *nh,
            family, action, a.ifname, ip);
 }
 
+/* Step past one netlink message. The remainder is unsigned so that NLMSG_OK() does not
+   trigger -Wsign-compare under clang; NLMSG_NEXT() must then not be used, because it
+   relies on a signed remainder going negative to stop on a final message whose aligned
+   length exceeds the remaining bytes. With an unsigned remainder that case would wrap
+   around and make the loop read past the received data, so the stop is explicit. */
+static int nl_step(const struct nlmsghdr **nh, unsigned *rem)
+{
+    unsigned step = NLMSG_ALIGN((*nh)->nlmsg_len);
+
+    if (step > *rem)
+        return 0;
+    *nh = (const struct nlmsghdr *)((const unsigned char *)*nh + step);
+    *rem -= step;
+    return 1;
+}
+
 static int nl_process_dump(struct mn_nl *nl, uint32_t seq,
                            struct mn_addr_set *out, const unsigned char *buf,
                            size_t len, int *done, int *seen_any,
                            char *err, size_t errlen)
 {
-    int rem = (int)len;
-    struct nlmsghdr *nh;
+    const struct nlmsghdr *nh = (const struct nlmsghdr *)buf;
+    unsigned rem = (unsigned)len;
+    int more = 1;
 
-    for (nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, rem);
-         nh = NLMSG_NEXT(nh, rem)) {
+    for (; more; more = nl_step(&nh, &rem)) {
+        if (!NLMSG_OK(nh, rem))
+            break;
         if (nh->nlmsg_seq != seq)
             continue;
         *seen_any = 1;
@@ -473,12 +491,14 @@ static int nl_process_events(struct mn_nl *nl,
                              unsigned *filtered_ra,
                              unsigned *filtered_noise)
 {
-    int rem = (int)len;
+    const struct nlmsghdr *nh = (const struct nlmsghdr *)buf;
+    unsigned rem = (unsigned)len;
     int interesting = 0;
-    struct nlmsghdr *nh;
+    int more = 1;
 
-    for (nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, rem);
-         nh = NLMSG_NEXT(nh, rem)) {
+    for (; more; more = nl_step(&nh, &rem)) {
+        if (!NLMSG_OK(nh, rem))
+            break;
         switch (nh->nlmsg_type) {
         case RTM_NEWADDR:
             nl_debug_addr_event(nl, nh, "add");

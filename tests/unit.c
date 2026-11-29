@@ -205,11 +205,25 @@ static void test_util(void)
     CHECK(rc != 0, "token symlink rejected");
     rc = mn_checked_read("tmp/link.txt", MN_FILE_CONF, buf, sizeof(buf), &len, 1, err, sizeof(err));
     CHECK(rc == 0 && !strcmp(buf, "hello\n"), "config symlink allowed: %s", err);
-    /* a CA outside the whitelisted roots must be refused (§03) */
-    write_file("/tmp/miniddns-outside-ca.pem", "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n");
-    chmod("/tmp/miniddns-outside-ca.pem", 0644);
-    rc = mn_checked_read("/tmp/miniddns-outside-ca.pem", MN_FILE_CA, buf, sizeof(buf), &len, 1, err, sizeof(err));
-    CHECK(rc != 0 && strstr(err, "whitelist") != NULL, "CA outside whitelist rejected: %s", err);
+    /* a CA outside the whitelisted roots must be refused (§03). The probe lives in a
+       private temporary directory rather than at a fixed /tmp path, so neither a
+       pre-created file nor a leftover from an earlier run can influence the result;
+       it is removed again below. */
+    {
+        char outside_dir[] = "/tmp/miniddns-unit-XXXXXX";
+        char outside_ca[256];
+        char *d = mkdtemp(outside_dir);
+        CHECK(d != NULL, "mkdtemp for outside CA");
+        if (d != NULL) {
+            snprintf(outside_ca, sizeof(outside_ca), "%s/outside-ca.pem", d);
+            write_file(outside_ca, "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n");
+            chmod(outside_ca, 0644);
+            rc = mn_checked_read(outside_ca, MN_FILE_CA, buf, sizeof(buf), &len, 1, err, sizeof(err));
+            CHECK(rc != 0 && strstr(err, "whitelist") != NULL, "CA outside whitelist rejected: %s", err);
+            unlink(outside_ca);
+            rmdir(d);
+        }
+    }
 
     /* exact size boundary: == limit is accepted, limit+1 is rejected */
     {
@@ -655,6 +669,86 @@ static void test_nl_decode(void)
         }
     }
 
+    /* v1.3.2: the netlink walk keeps an unsigned remainder (clang -Wsign-compare) and
+       stops explicitly instead of relying on NLMSG_NEXT() driving an int negative.
+       Datagram A leaves a valid RTM_NEWLINK (idx 7003) in the receive buffer at the
+       offset where a wrapped-around walk would continue; datagram B ends with a
+       message whose aligned length (40) exceeds its remaining bytes (37). The correct
+       walk decodes A's 7001/7004 and B's 7002/7006 and never sees the stale 7003. */
+    {
+        int sv[2];
+        struct mn_nl tnl;
+        struct nl_test_link {
+            struct nlmsghdr nlh;
+            struct ifinfomsg ifi;
+            struct rtattr rta;
+            unsigned char payload[1];
+            unsigned char pad[3];
+        };
+        unsigned char a[104];
+        unsigned char b[69];
+        struct nl_test_link *m;
+        int ov = 0, dr;
+        int seen7003 = 0;
+        size_t k;
+        char derr2[128];
+
+        memset(a, 0, sizeof(a));
+        memset(b, 0, sizeof(b));
+        m = (struct nl_test_link *)a;                 /* A[0..32): idx 7001 */
+        m->nlh.nlmsg_type = RTM_NEWLINK;
+        m->nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+        m->ifi.ifi_index = 7001;
+        m->ifi.ifi_flags = IFF_UP;
+        m = (struct nl_test_link *)(a + 32);          /* A[32..64): idx 7004 */
+        m->nlh.nlmsg_type = RTM_NEWLINK;
+        m->nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+        m->ifi.ifi_index = 7004;
+        m->ifi.ifi_flags = IFF_UP;
+        /* A[64..72) stays zero: its "nlmsg_len" is 0, so the walk stops there and the
+           rest of A only seeds the buffer. */
+        m = (struct nl_test_link *)(a + 72);          /* A[72..104): stale idx 7003 */
+        m->nlh.nlmsg_type = RTM_NEWLINK;
+        m->nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+        m->ifi.ifi_index = 7003;
+        m->ifi.ifi_flags = IFF_UP;
+        m = (struct nl_test_link *)b;                 /* B[0..32): idx 7002 */
+        m->nlh.nlmsg_type = RTM_NEWLINK;
+        m->nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+        m->ifi.ifi_index = 7002;
+        m->ifi.ifi_flags = IFF_UP;
+        m = (struct nl_test_link *)(b + 32);          /* B[32..69): idx 7006, len 37 */
+        m->nlh.nlmsg_type = RTM_NEWLINK;
+        m->nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)) + RTA_LENGTH(1);
+        m->ifi.ifi_index = 7006;
+        m->ifi.ifi_flags = IFF_UP;
+        m->rta.rta_len = RTA_LENGTH(1);
+        CHECK(m->nlh.nlmsg_len == 37u && NLMSG_ALIGN(m->nlh.nlmsg_len) == 40u,
+              "trailing link message is not 4-byte aligned: len=%u", m->nlh.nlmsg_len);
+
+        CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sv) == 0,
+              "socketpair for non-aligned netlink walk");
+        if (sv[0] >= 0) {
+            memset(&tnl, 0, sizeof(tnl));
+            tnl.fd = sv[0];
+            CHECK(send(sv[1], a, sizeof(a), 0) == (ssize_t)sizeof(a) &&
+                  send(sv[1], b, sizeof(b), 0) == (ssize_t)sizeof(b),
+                  "send seed and non-aligned datagrams");
+            dr = mn_nl_drain_filtered(&tnl, NULL, &ov, NULL, derr2, sizeof(derr2));
+            /* Datagram A contributes 7001 and 7004, datagram B 7002 and 7006. */
+            for (k = 0; k < tnl.n_links; k++) {
+                if (tnl.links[k].idx == 7003) seen7003 = 1;
+            }
+            CHECK(dr == 1 && tnl.n_links == 4 && tnl.links[0].idx == 7001 &&
+                  tnl.links[1].idx == 7004 && tnl.links[2].idx == 7002 &&
+                  tnl.links[3].idx == 7006 && !seen7003,
+                  "non-aligned final message stops the walk: dr=%d links=%zu seen_stale=%d",
+                  dr, tnl.n_links, seen7003);
+            close(sv[0]);
+            close(sv[1]);
+        }
+    }
+
     {
         int overflow = 0;
         char err[256];
@@ -768,6 +862,41 @@ static void test_sched(void)
     CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 10:00:00 GMT", 1623232800) <= 86400,
           "retry-after HTTP-date");
     CHECK(mn_retry_after_seconds("garbage", 0) == -1, "retry-after invalid");
+    /* HTTP-date: exact delay, the UTC alias, and malformed or non-GMT values */
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 10:00:00 GMT", 1623232770) == 30,
+          "retry-after HTTP-date exact delay");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 10:00:00 UTC", 1623232770) == 30,
+          "retry-after HTTP-date accepts UTC");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 10:00:00 PST", 0) == -1,
+          "retry-after HTTP-date rejects non-GMT zone");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 10:00:00 GMT+0200", 0) == -1,
+          "retry-after HTTP-date rejects a trailing zone offset");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 10:00:00 GMT extra", 0) == -1,
+          "retry-after HTTP-date rejects trailing garbage");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 25:00:00 GMT", 0) == -1,
+          "retry-after HTTP-date rejects hour out of range");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 10:61:00 GMT", 0) == -1,
+          "retry-after HTTP-date rejects minute out of range");
+    CHECK(mn_retry_after_seconds("Wed, 09 Xxx 2021 10:00:00 GMT", 0) == -1,
+          "retry-after HTTP-date rejects unknown month");
+    CHECK(mn_retry_after_seconds("Wed, 32 Jun 2021 10:00:00 GMT", 0) == -1,
+          "retry-after HTTP-date rejects day out of range");
+    CHECK(mn_retry_after_seconds("Wed, 31 Jun 2021 10:00:00 GMT", 0) == -1,
+          "retry-after HTTP-date rejects a day the month does not have");
+    CHECK(mn_retry_after_seconds("Mon, 29 Feb 2021 10:00:00 GMT", 0) == -1,
+          "retry-after HTTP-date rejects 29 Feb in a common year");
+    CHECK(mn_retry_after_seconds("Thu, 29 Feb 2024 10:00:00 GMT", 0) == 86400,
+          "retry-after HTTP-date accepts 29 Feb in a leap year");
+    CHECK(mn_retry_after_seconds("Thu, 01 Jan 1970 00:00:00 GMT", 0) == 1,
+          "retry-after HTTP-date accepts the epoch (clamped to 1 s)");
+    CHECK(mn_retry_after_seconds("Sun, 06 Nov 1994 08:49:37 GMT", 784111767) == 10,
+          "retry-after HTTP-date reference example");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 2021 10:00:61 GMT", 0) == -1,
+          "retry-after HTTP-date rejects seconds out of range");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 10000 10:00:00 GMT", 0) == -1,
+          "retry-after HTTP-date rejects year out of range");
+    CHECK(mn_retry_after_seconds("Wed, 09 Jun 69 10:00:00 GMT", 0) == -1,
+          "retry-after HTTP-date rejects two-digit year");
 
     mn_debounce_event(&d, 0, 1500, 15000);
     CHECK(!mn_debounce_due(&d, 1499) && mn_debounce_due(&d, 1500), "single event 1.5s");
@@ -1091,6 +1220,37 @@ static void test_json(void)
     }
 }
 
+/* ---------------------------------------------------------- ca fixtures
+   `ca/` is a build artifact (`make ca-refresh`), not tracked by git, and the §03
+   artifact root is detected from files inside it. The fixtures are therefore created
+   by the test itself: without them the whitelist and streaming-loader checks below
+   silently disappeared on a clean checkout (six fewer checks, still "0 failures")
+   instead of failing. */
+static int ca_fixture(const char *name, int copies)
+{
+    char dst[MN_PATH_MAX], buf[8192];
+    size_t got;
+    int i;
+    FILE *in, *out;
+
+    if (mkdir("ca", 0755) != 0 && errno != EEXIST) return -1;
+    snprintf(dst, sizeof(dst), "ca/%s", name);
+    in = fopen("tmp/ca.pem", "rb");
+    if (in == NULL) return -1;
+    out = fopen(dst, "wb");
+    if (out == NULL) { fclose(in); return -1; }
+    for (i = 0; i < copies; i++) {
+        if (fseek(in, 0, SEEK_SET) != 0) break;
+        while ((got = fread(buf, 1, sizeof(buf), in)) > 0) {
+            if (fwrite(buf, 1, got, out) != got) break;
+        }
+    }
+    fclose(in);
+    fclose(out);
+    chmod(dst, 0644);
+    return 0;
+}
+
 /* -------------------------------------------------------------- ca load */
 static void test_ca(void)
 {
@@ -1100,11 +1260,12 @@ static void test_ca(void)
     void *arena = NULL;
     size_t n = 0, len = 0;
     struct mn_ca_info info;
+    int have_ca = 0, owned = 0;
     memset(&info, 0, sizeof(info));
     memset(&ca, 0, sizeof(ca));
 
     if (read_file("tmp/ca.pem", buf, sizeof(buf)) != 0) {
-        fprintf(stderr, "SKIP ca tests: tmp/ca.pem missing (run via run.sh)\n");
+        fprintf(stderr, "SKIP ca tests: tmp/ca.pem missing (run via make test)\n");
         return;
     }
     len = strlen(buf);
@@ -1124,89 +1285,101 @@ static void test_ca(void)
         CHECK(rc != 0 || info.n_skipped > 0 || n < 2, "bad base64 skipped/counted");
     }
 
-    /* §14.1 symlink CA path (whitelisted under artifact root) */
+    /* §14.1: a symlinked CA below the artifact root, and §14.3: the streaming 4 KiB
+       loader must agree with the full-buffer parser across chunk boundaries. The
+       fixtures are created here (ca_fixture()) so both checks run on every checkout
+       instead of depending on the untracked ca/ snapshot. `owned` records what this
+       test created: an existing file (for example the real snapshot produced by
+       `make ca-refresh`) is used as it is and never deleted. */
+    if (access("ca/ca-certificates.crt", F_OK) != 0) {
+        if (ca_fixture("ca-certificates.crt", 1) == 0) owned |= 1;
+    }
+    if (access("ca/test-ca.pem", F_OK) != 0) {
+        if (ca_fixture("test-ca.pem", 1) == 0) owned |= 2;
+    }
+    if (owned & 2 || access("ca/test-ca-link.pem", F_OK) != 0) {
+        unlink("ca/test-ca-link.pem");
+        if (symlink("test-ca.pem", "ca/test-ca-link.pem") == 0) owned |= 4;
+    }
+    have_ca = (access("ca/ca-certificates.crt", F_OK) == 0 &&
+               access("ca/test-ca-link.pem", F_OK) == 0);
+    CHECK(have_ca, "CA fixtures available under the artifact root (owned=0x%x)", owned);
     mn_find_artifact_root(root, sizeof(root));
-    if (root[0]) {
+    if (have_ca)
+        CHECK(root[0] != '\0', "artifact root detected for the CA fixtures");
+    if (have_ca && root[0]) {
         snprintf(path, sizeof(path), "%.400s/ca/test-ca-link.pem", root);
-        if (access(path, F_OK) == 0) {
-            CHECK(mn_ca_init(&ca, path, 1, err, sizeof(err)) == 0, "symlink CA loads: %s", err);
-            if (ca.anchors) {
-                size_t got = 0;
-                mn_ca_current(&ca, &got);
-                CHECK(got >= 1, "symlink CA anchors=%zu", got);
-            }
-            /* §14.3: mtime change with identical content reloads successfully */
-            {
-                char target[MN_PATH_MAX];
-                snprintf(target, sizeof(target), "%.400s/ca/test-ca.pem", root);
-                utime(target, NULL);
-                CHECK(mn_ca_refresh(&ca) == 0, "CA reload on mtime change");
-                CHECK(ca.n_anchors >= 1, "CA anchors retained after reload");
-            }
-            mn_ca_free(&ca);
+        CHECK(mn_ca_init(&ca, path, 1, err, sizeof(err)) == 0, "symlink CA loads: %s", err);
+        if (ca.anchors) {
+            size_t got = 0;
+            mn_ca_current(&ca, &got);
+            CHECK(got >= 1, "symlink CA anchors=%zu", got);
         }
-        /* v1.3 REQ-03: streaming 4 KiB CA loader matches full-buffer parser across chunk boundaries */
-        snprintf(path, sizeof(path), "%.400s/../ca/ca-certificates.crt", root);
-        if (access(path, F_OK) == 0) {
+        /* §14.3: mtime change with identical content reloads successfully */
+        {
+            char target[MN_PATH_MAX];
+            snprintf(target, sizeof(target), "%.400s/ca/test-ca.pem", root);
+            utime(target, NULL);
+            CHECK(mn_ca_refresh(&ca) == 0, "CA reload on mtime change");
+            CHECK(ca.n_anchors >= 1, "CA anchors retained after reload");
+        }
+        mn_ca_free(&ca);
+
+        /* v1.3 REQ-03: 12 copies of the test certificate are ~14 KiB, i.e. several
+           full 4 KiB chunks; the copies are distinct anchors (the loader keeps
+           duplicates), so a chunk-boundary bug shows up as a count mismatch. */
+        if (ca_fixture("stream-src.crt", 12) == 0) {
             char *full = (char *)malloc(MN_LIMIT_CA_FILE + 1);
             CHECK(full != NULL, "alloc full CA bundle for parity test");
-            if (full && read_file(path, full, MN_LIMIT_CA_FILE + 1) == 0) {
+            if (full != NULL && read_file("ca/stream-src.crt", full, MN_LIMIT_CA_FILE + 1) == 0) {
                 br_x509_trust_anchor *ta2 = NULL;
                 void *arena2 = NULL;
                 size_t n2 = 0, got2 = 0;
                 struct mn_ca_info info2;
+
                 memset(&info2, 0, sizeof(info2));
-                memset(&ca, 0, sizeof(ca));
+                CHECK(strlen(full) > 8192, "parity bundle spans >2 chunks: %zu bytes",
+                      strlen(full));
                 CHECK(mn_ca_parse_bundle(full, strlen(full), &ta2, &n2, &arena2, &info2,
                                          err, sizeof(err)) == 0,
                       "full CA bundle parse: %s", err);
-                /* Put a symlink inside tests/ca -> real bundle so whitelist allows it */
+                snprintf(path, sizeof(path), "%.400s/ca/stream-src.crt", root);
+                memset(&ca, 0, sizeof(ca));
+                CHECK(mn_ca_init(&ca, path, 1, err, sizeof(err)) == 0,
+                      "streaming CA init multi-cert (>4KiB): %s", err);
+                mn_ca_current(&ca, &got2);
+                CHECK(got2 == n2 && got2 >= 4,
+                      "streaming CA count matches buffer parse: stream=%zu buf=%zu",
+                      got2, n2);
+                /* A failed reload must keep the previously loaded anchors. */
                 {
-                    char linkp[MN_PATH_MAX];
-                    snprintf(linkp, sizeof(linkp), "%.400s/ca/stream-test.crt", root);
-                    unlink(linkp);
-                    if (symlink(path, linkp) == 0) {
-                        /* symlink resolves outside tests/ca -> rejected unless copied; test copy */
-                        unlink(linkp);
-                    }
-                    {
-                        FILE *out = fopen(linkp, "wb");
-                        if (out) {
-                            fwrite(full, 1, strlen(full), out);
-                            fclose(out);
-                            chmod(linkp, 0644);
-                            CHECK(mn_ca_init(&ca, linkp, 1, err, sizeof(err)) == 0,
-                                  "streaming CA init multi-cert (>4KiB): %s", err);
-                            mn_ca_current(&ca, &got2);
-                            CHECK(got2 == n2 && got2 > 50,
-                                  "streaming CA count matches buffer parse: stream=%zu buf=%zu",
-                                  got2, n2);
-                            /* Reload failure on corrupted bundle keeps old anchors */
-                            {
-                                FILE *badf = fopen(linkp, "wb");
-                                if (badf) {
-                                    fputs("not a valid pem\n", badf);
-                                    fclose(badf);
-                                    chmod(linkp, 0644);
-                                    CHECK(mn_ca_refresh(&ca) == 0,
-                                          "streaming CA refresh failure keeps old anchors");
-                                    got2 = 0;
-                                    mn_ca_current(&ca, &got2);
-                                    CHECK(got2 == n2,
-                                          "old anchors preserved after failed reload: %zu vs %zu",
-                                          got2, n2);
-                                }
-                            }
-                            mn_ca_free(&ca);
-                            unlink(linkp);
-                        }
+                    FILE *badf = fopen("ca/stream-src.crt", "wb");
+                    if (badf != NULL) {
+                        fputs("not a valid pem\n", badf);
+                        fclose(badf);
+                        chmod("ca/stream-src.crt", 0644);
+                        CHECK(mn_ca_refresh(&ca) == 0,
+                              "streaming CA refresh failure keeps old anchors");
+                        got2 = 0;
+                        mn_ca_current(&ca, &got2);
+                        CHECK(got2 == n2,
+                              "old anchors preserved after failed reload: %zu vs %zu",
+                              got2, n2);
                     }
                 }
+                mn_ca_free(&ca);
                 free(arena2);
             }
             free(full);
         }
     }
+    /* Only what this test created is removed; `ca/stream-src.crt` always is (unique
+       name), and rmdir() only succeeds when the directory is empty again. */
+    unlink("ca/stream-src.crt");
+    if (owned & 4) unlink("ca/test-ca-link.pem");
+    if (owned & 2) unlink("ca/test-ca.pem");
+    if (owned & 1) unlink("ca/ca-certificates.crt");
+    rmdir("ca");
 }
 
 /* ----------------------------------------------------------- provider */

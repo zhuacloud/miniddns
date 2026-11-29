@@ -300,6 +300,20 @@ def main():
     except subprocess.TimeoutExpired:
         holder.kill()
 
+    # 15b. a symlink at the lock path is refused (fail closed, like the token file)
+    lock_link = os.path.join(TMP, "lock-link")
+    lock_real = os.path.join(TMP, "held.lock")
+    try:
+        os.unlink(lock_link)
+    except OSError:
+        pass
+    os.symlink(lock_real, lock_link)
+    cfg_locksym = write_conf("locksym.conf", conf(ca_good, lock=lock_link))
+    r = run(base + ["--once", "-c", cfg_locksym], srv.port)
+    check("lock file symlink rejected", r.returncode != 0 and "lock_symlink_rejected" in out(r),
+          out(r)[-400:])
+    os.unlink(lock_link)
+
     # 16. token symlink rejected (§03)
     sym_target = os.path.join(TMP, "token-real")
     with open(sym_target, "w") as f:
