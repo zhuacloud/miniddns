@@ -21,6 +21,9 @@ jobs:
     timeout-minutes: 30
     env:
       ZIG_VERSION: 0.13.0
+      # Allow the `sudo -n unshare` fallback of the namespace harnesses in case the
+      # runner confines unprivileged user namespaces (everything then runs as root).
+      MINIDDNS_NS_SUDO: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -34,8 +37,10 @@ jobs:
           tar -xJf "${RUNNER_TEMP}/zig.tar.xz" -C "${RUNNER_TEMP}/zig" --strip-components=1
           "${RUNNER_TEMP}/zig/zig" version
 
-      - name: Build
-        run: make -j"$(nproc)"
+      # -Werror turns "zero warnings" (design §14.6) into an enforced gate for the
+      # project sources; the vendored BearSSL is compiled with -w by the Makefile.
+      - name: Build (gcc, warnings are errors)
+        run: make -j"$(nproc)" WARN="-Wall -Wextra -Wno-unused-parameter -Werror"
 
       - name: Specification, unit-file and config checks
         run: |
@@ -44,11 +49,27 @@ jobs:
           make check-config
           make source-dist VERSION=0.0.0-ci
 
+      # MINIDDNS_TEST_STRICT=1: the real-netlink event tests need a private
+      # user+net namespace; if the runner cannot provide one the gate fails instead of
+      # silently running without the event-path coverage.
       - name: Unit and integration tests
         run: make test
+        env:
+          MINIDDNS_TEST_STRICT: "1"
 
       - name: Sanitizer build and tests
         run: make test-asan
+        env:
+          MINIDDNS_TEST_STRICT: "1"
+
+      - name: Clang build (warnings are errors) and tests
+        run: |
+          set -euo pipefail
+          rm -rf build tests/build
+          make -j"$(nproc)" CC=clang WARN="-Wall -Wextra -Wno-unused-parameter -Werror"
+          make test
+        env:
+          MINIDDNS_TEST_STRICT: "1"
 
       - name: Short soak/resource gate
         run: make soak SOAK_SECONDS=60 SOAK_INTERVAL=2
@@ -60,6 +81,10 @@ jobs:
           ZIG="${RUNNER_TEMP}/zig/zig"
           make dist VERSION="${V}" TARGET_ARCH=x64 LIBC=musl \
                ZIG_TARGET=x86_64-linux-musl ZIG="${ZIG}"
+          # The musl artifact is the one users install: gate its memory/CPU too. Its
+          # allocator comes from the toolchain, so a ZIG_VERSION bump must pass this.
+          make soak-musl SOAK_MUSL_SECONDS=120 SOAK_INTERVAL=2 \
+               SOAK_BINARY="dist/miniddns-${V}-linux-x64-musl/bin/miniddns"
           make dist VERSION="${V}" TARGET_ARCH=x64 LIBC=glibc \
                ZIG_TARGET=x86_64-linux-gnu ZIG="${ZIG}"
           mkdir -p release-assets

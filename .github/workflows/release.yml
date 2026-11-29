@@ -76,9 +76,12 @@ jobs:
       # Everything below must succeed before a tag is created.  A failed build
       # therefore never leaves an orphan tag.
       - name: Build, test and sanitize
+        env:
+          MINIDDNS_TEST_STRICT: "1"
+          MINIDDNS_NS_SUDO: "1"
         run: |
           set -euo pipefail
-          make -j"$(nproc)"
+          make -j"$(nproc)" WARN="-Wall -Wextra -Wno-unused-parameter -Werror"
           make spec-check
           make verify-units
           make test
@@ -144,6 +147,12 @@ jobs:
             tar -czf "release-assets/${id}.tar.gz" -C dist "${id}"
             echo "::endgroup::"
           done
+          # Gate the artifact users install (static x64 musl). Its allocator comes from
+          # the Zig toolchain, so this must run on every release and whenever
+          # ZIG_VERSION changes (docs/RELEASE_PROCESS.md section 2).
+          MINIDDNS_NS_SUDO=1 python3 scripts/soak.py --seconds 120 --interval 2 --strict \
+            --binary "dist/miniddns-${VERSION}-linux-x64-musl/bin/miniddns" \
+            --libc musl --mock-mode netns
           cp "dist/miniddns-${VERSION}-src.tar.gz" "release-assets/miniddns-${VERSION}-src.tar.gz"
           (cd release-assets && sha256sum *.tar.gz > SHA256SUMS)
           echo "Built packages:"
