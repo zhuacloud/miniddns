@@ -113,36 +113,36 @@ def build_ca_bundle(test_ca_path, dst_path):
     os.chmod(dst_path, 0o644)
 
 
+def artifact_root(binary):
+    """Mirror the daemon's §03 lookup for a binary: the directory holding bin/ and ca/."""
+    d = os.path.dirname(os.path.abspath(binary))
+    for cand in (d, os.path.dirname(d)):
+        if (os.path.isfile(os.path.join(cand, "conf", "miniddns.conf")) or
+                os.path.isfile(os.path.join(cand, "ca", "ca-certificates.crt"))):
+            return cand
+    return None
+
+
 def run_in_netns(args):
-    """Re-exec this script inside an isolated user+mount+net namespace for static musl."""
-    hosts = tempfile.NamedTemporaryFile("w", prefix="mn-hosts-", delete=False)
+    """Re-exec this script inside a private mount+net namespace for static musl builds
+    (they cannot be LD_PRELOADed). 77 = SKIP, 1 in --strict mode (CI gate)."""
+    sys.path.insert(0, os.path.join(ROOT, "tests"))
+    from event_harness import run_in_namespace  # noqa: E402  (same helpers as the tests)
+    inner = [
+        "--seconds", str(args.seconds),
+        "--interval", str(args.interval),
+        "--sample", str(args.sample),
+        "--binary", os.path.abspath(args.binary),
+        "--mock-mode", "hosts",
+    ]
+    if args.libc:
+        inner += ["--libc", args.libc]
+    scratch = tempfile.mkdtemp(prefix="miniddns-soak-ns-")
     try:
-        hosts.write("127.0.0.1 localhost api.cloudflare.com api.ipify.org "
-                    "ipv4.icanhazip.com ipv4.ident.me\n")
-        hosts.close()
-        os.chmod(hosts.name, 0o644)
-        inner = [
-            sys.executable, os.path.abspath(__file__),
-            "--seconds", str(args.seconds),
-            "--interval", str(args.interval),
-            "--sample", str(args.sample),
-            "--binary", os.path.abspath(args.binary),
-            "--mock-mode", "hosts",
-        ]
-        if args.libc:
-            inner += ["--libc", args.libc]
-        cmd = [
-            "unshare", "-rmn", "--", "sh", "-c",
-            "ip link set lo up 2>/dev/null || true; "
-            "mount --bind \"$1\" /etc/hosts && shift && exec \"$@\"",
-            "_", hosts.name,
-        ] + inner
-        return subprocess.call(cmd)
+        return run_in_namespace(os.path.abspath(__file__), inner, scratch, "soak",
+                                strict=args.strict)
     finally:
-        try:
-            os.unlink(hosts.name)
-        except OSError:
-            pass
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def main():
@@ -153,6 +153,8 @@ def main():
     ap.add_argument("--binary", default=os.path.join(ROOT, "build", "miniddns"))
     ap.add_argument("--libc", choices=["musl", "glibc"], default=None)
     ap.add_argument("--mock-mode", choices=["preload", "netns", "hosts"], default="preload")
+    ap.add_argument("--strict", action="store_true",
+                    help="in --mock-mode netns: no private namespace is a failure, not a SKIP")
     args = ap.parse_args()
     if args.seconds < 2 or args.interval < 1:
         print("ERROR: seconds and interval too small", file=sys.stderr)
@@ -166,7 +168,14 @@ def main():
     if args.mock_mode == "netns":
         return run_in_netns(args)
 
-    libc = args.libc or detect_libc(binary)
+    detected = detect_libc(binary)
+    libc = args.libc or detected
+    if args.libc and args.libc != detected:
+        # `make soak-musl` passes --libc musl: a glibc binary must never pass that gate
+        # with the (looser) glibc limits by mistake.
+        print("ERROR: --libc %s but the binary reports libc=%s" % (args.libc, detected),
+              file=sys.stderr)
+        return 2
     lim = LIMITS[libc]
     preload = os.path.join(ROOT, "tests", "build", "redirect.so")
     if args.mock_mode == "preload" and not os.path.isfile(preload):
@@ -174,15 +183,30 @@ def main():
               file=sys.stderr)
         return 2
 
+    # §03 only accepts a CA bundle below /etc, /usr/share or the binary's artifact root.
+    # `build/miniddns` has the repository as its root, a dist binary has its own prefix;
+    # place the synthetic bundle inside whichever root the daemon will actually use.
+    # Checked before the scratch directory is created so this error path leaks nothing.
+    root = artifact_root(binary)
+    if root is None:
+        print("ERROR: %s has no artifact root (neither its directory nor the one above "
+              "holds conf/miniddns.conf or ca/ca-certificates.crt); the daemon would refuse "
+              "every CA bundle. For an in-tree build run `make ca-refresh` first (the "
+              "snapshot is a build artifact and not tracked); dist artifacts ship it."
+              % binary, file=sys.stderr)
+        return 2
+
     tmp = tempfile.mkdtemp(prefix="miniddns-soak-")
-    ca_artifact = os.path.join(ROOT, "ca", "soak-ca-%d.pem" % os.getpid())
     problems = []
+    ca_artifact = os.path.join(root, "ca", "soak-ca-%d.pem" % os.getpid()) \
+        if os.path.isdir(os.path.join(root, "ca")) else os.path.join(root, "soak-ca-%d.pem" % os.getpid())
     try:
         certdir = os.path.join(tmp, "certs")
         ca = generate_certs(certdir)
         os.chmod(ca, 0o644)
         os.makedirs(os.path.dirname(ca_artifact), exist_ok=True)
         build_ca_bundle(ca, ca_artifact)
+        os.chmod(ca_artifact, 0o644)
 
         tokfile = os.path.join(tmp, "cloudflare.token")
         with open(tokfile, "w") as f:

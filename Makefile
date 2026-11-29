@@ -64,9 +64,10 @@ DEP      := $(OBJ:.o=.d)
 
 .DEFAULT_GOAL := all
 
-.PHONY: all static doc test test-asan units verify-units ca-refresh install dist \
+.PHONY: all static doc test test-asan test-event units verify-units ca-refresh install dist \
         clean spec-check check-config check-ca print-ip version version-check \
-        changelog verify-artifacts source-dist openwrt-metadata soak
+        changelog verify-artifacts source-dist openwrt-metadata soak soak-musl \
+        soak-accept soak-bin-ready
 
 version:
 	@echo $(VERSION)
@@ -217,17 +218,82 @@ test-asan:
 	              LDFLAGS="-pie -Wl,--gc-sections -fsanitize=address,undefined"; \
 	  $(MAKE) -C tests run ASAN=1
 
+# Real-netlink event loop test on its own (also part of `make test`): real rtnetlink
+# events from a dummy interface inside a private pid+mount+net namespace against the
+# TLS mock. `make test` reports exit 77 as SKIP; a direct `make test-event` fails on it
+# so CI or a release checklist cannot silently run without the event-path coverage.
+# MINIDDNS_NS_SUDO=1 allows the `sudo -n unshare` fallback where unprivileged user
+# namespaces are confined (it runs the harness and the daemon as root).
+test-event: soak-bin-ready
+	python3 tests/event_harness.py --binary $(SOAK_BINARY) --strict
+
 spec-check:
 	@python3 tests/spec_check.py
 
 check-config: all
 	./build/miniddns --check-config --allow-non-root-owner -c conf/miniddns.conf.example
 
+# Short smoke (CI default): LD_PRELOAD redirects both providers to the TLS mock.
 SOAK_SECONDS ?= 60
 SOAK_INTERVAL ?= 2
-soak: all
+SOAK_BINARY ?= build/miniddns
+# The soak/event targets build the in-tree binary only when that is the target. An
+# explicit SOAK_BINARY (a `make dist` artifact) is used as it is: depending on `all`
+# instead would recompile build/ with the default dynamic flags right after a static
+# dist build and silently replace that binary.
+# The in-tree binary also needs the CA snapshot: §03 only accepts a CA bundle below
+# /etc, /usr/share or the artifact root, and the artifact root of build/miniddns is the
+# repository. ca/ca-certificates.crt is a build artifact (not tracked), so without this
+# `make soak` fails on a clean checkout while CI runs it before any `make dist`.
+soak-bin-ready:
+	@set -e; if [ "$(SOAK_BINARY)" = "build/miniddns" ]; then \
+	    $(MAKE) all; \
+	    [ -f ca/ca-certificates.crt ] || $(MAKE) ca-refresh; \
+	 elif [ ! -x "$(SOAK_BINARY)" ]; then \
+	    echo "FATAL: SOAK_BINARY is not executable: $(SOAK_BINARY)"; exit 1; \
+	 fi
+# `set -e` above is load-bearing: a POSIX `if` compound returns the status of its LAST
+# command, so without it a failing `make all` would be masked by the CA check and the
+# gate would silently run a stale build/miniddns.
+# `soak` alone always uses the LD_PRELOAD mock, which a static or cross-built artifact
+# cannot use (the preload would be ignored and the daemon would talk to the real
+# providers). Artifacts go through `soak-musl`/`soak-accept`, which use a private
+# namespace instead.
+soak: soak-bin-ready
+	@if [ "$(SOAK_BINARY)" != "build/miniddns" ]; then \
+	    echo "FATAL: 'make soak' only runs the default in-tree binary (LD_PRELOAD mock)."; \
+	    echo "       Run 'make soak' without SOAK_BINARY, or use"; \
+	    echo "       'make soak-musl SOAK_BINARY=$(SOAK_BINARY)' for an artifact."; \
+	    exit 1; \
+	 fi
 	$(MAKE) -C tests build/redirect.so
-	python3 scripts/soak.py --seconds $(SOAK_SECONDS) --interval $(SOAK_INTERVAL)
+	python3 scripts/soak.py --seconds $(SOAK_SECONDS) --interval $(SOAK_INTERVAL) \
+	        --binary $(SOAK_BINARY)
+
+# Static musl builds cannot be LD_PRELOADed: the mock is reached through a private
+# /etc/hosts inside a pid+mount+net namespace. The gate is strict: no namespace (see
+# MINIDDNS_NS_SUDO in tests/event_harness.py) is a failure, never a SKIP, and the
+# binary must really report libc=musl. The C library allocator is part of the toolchain
+# (Zig ships its own malloc for musl since 0.17), so this gate MUST be re-run whenever
+# ZIG_VERSION changes: with 0.17.1 the same source grows by ~13 KiB per cycle and fails
+# every memory limit below.
+SOAK_MUSL_SECONDS ?= 120
+soak-musl: soak-bin-ready
+	python3 scripts/soak.py --seconds $(SOAK_MUSL_SECONDS) --interval $(SOAK_INTERVAL) \
+	        --binary $(SOAK_BINARY) --libc musl --mock-mode netns --strict
+
+# §14.4 acceptance soak: steady state + real address changes (exactly one write per
+# change), once per write_memo_ms configuration: SOAK_ACCEPT_SECONDS is the duration of
+# EACH run, so the target takes twice that (the spec's 24 h => SOAK_ACCEPT_SECONDS=86400
+# and about 48 h wall clock). 60 s cycles need >= 1 h per run; lower SOAK_ACCEPT_INTERVAL
+# for a short local check (the script refuses a run that cannot fit the address changes).
+SOAK_ACCEPT_SECONDS ?= 3600
+SOAK_ACCEPT_INTERVAL ?= 60
+soak-accept: soak-bin-ready
+	python3 scripts/soak_event.py --seconds $(SOAK_ACCEPT_SECONDS) \
+	        --interval $(SOAK_ACCEPT_INTERVAL) --memo-ms 0 --binary $(SOAK_BINARY) --strict
+	python3 scripts/soak_event.py --seconds $(SOAK_ACCEPT_SECONDS) \
+	        --interval $(SOAK_ACCEPT_INTERVAL) --memo-ms 60000 --binary $(SOAK_BINARY) --strict
 check-ca: all
 	./build/miniddns --check-ca --allow-non-root-owner
 print-ip: all
