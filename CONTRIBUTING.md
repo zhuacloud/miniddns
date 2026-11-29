@@ -87,5 +87,11 @@ verifies both native libc artifact layouts without publishing anything.
   workflow injects `VERSION=X.Y.Z`. See `docs/RELEASE_PROCESS.md` section 1.
 - Run `make test`, `make test-asan`, `make spec-check` and `make dist` before
   opening a pull request.
+- If you touch the event loop, netlink, the TLS/HTTP allocation pattern or the
+  build toolchain, also run `make test-event` and `make soak-musl` (the musl
+  allocator comes from Zig, see `docs/RELEASE_PROCESS.md` section 2).
+- `make test` builds with warnings allowed; CI compiles with `-Werror`. Run
+  `make WARN="-Wall -Wextra -Wno-unused-parameter -Werror"` before opening a
+  pull request that touches C sources.
 - Keep the zero-write invariant intact: no write request when the IP is
   unchanged.

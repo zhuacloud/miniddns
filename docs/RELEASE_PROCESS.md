@@ -73,6 +73,15 @@ miniddns-<version>-linux-<arch>-<libc>.tar.gz
   compatible glibc on the target. `scripts/verify_release_artifacts.py`
   asserts that musl builds have no `PT_INTERP` and glibc builds do.
 
+**Zig version and the musl allocator.** `ZIG_VERSION` is pinned in both
+workflows and is part of the artifact's behaviour, not only of its build: the
+static binary embeds the C library allocator that the pinned Zig ships
+(0.13.0 → musl mallocng; 0.17 and later → Zig's own malloc, under which this
+daemon grows by roughly 13 KiB per cycle and fails every memory limit). Before
+bumping `ZIG_VERSION`, run `SOAK_MUSL_SECONDS=3600 make soak-musl` with the
+new toolchain locally; CI and the release workflow then run the 120 s gate on
+the built x64 musl package. See design.md §14.5.
+
 ## 3. How to trigger a release
 
 GitHub → **Actions** → **Release** → **Run workflow**:
@@ -111,6 +120,8 @@ The workflow performs exactly these steps, in order:
    The source tarball is rebuilt and verified to be byte-identical.
 4. **Build all eight platform packages** with `make dist`; each produces a
    self-contained prefix directory and runs the artifact verification gate.
+   The x64 musl binary (the package users install) then has to pass the
+   `scripts/soak.py` memory/CPU gate (`--mock-mode netns --strict`, 120 s).
 5. **Aggregate checksums** and copy the source tarball:
    one `SHA256SUMS` covering eight binary tarballs plus the source tarball.
 6. **Create and push the tag** at the final HEAD, only after steps 2–5 pass.
@@ -213,9 +224,17 @@ On every push/PR to `main` (and on manual dispatch), CI:
 - builds with `make -j"$(nproc)"`;
 - runs `make spec-check`, `make verify-units`, `make check-config`,
   `make test`, `make test-asan`, a short `make soak` (60 s) and a source
-  tarball smoke test;
+  tarball smoke test; `make test` includes the real-netlink event tests,
+  which need a private pid+mount+net namespace — `MINIDDNS_TEST_STRICT=1` turns a
+  missing namespace into a failure instead of a skip, and `MINIDDNS_NS_SUDO=1`
+  allows the `sudo -n unshare` fallback for runners that confine unprivileged
+  user namespaces (the harness, the daemon and the mock then run as root);
+- rebuilds with clang and runs `make test` again as a zero-warning gate (`-Werror`
+  for the project sources in both builds);
 - builds the two native x64 packages (`musl` and `glibc`) with
-  `make dist` to verify the artifact structure and manifest gate;
+  `make dist` to verify the artifact structure and manifest gate, and runs
+  `make soak-musl` on the x64 musl binary (the soak targets use an explicit
+  `SOAK_BINARY` as it is and never rebuild `build/`).
 - uploads those tarballs as build artifacts (nothing is published).
 
 ## 7. Changelog policy

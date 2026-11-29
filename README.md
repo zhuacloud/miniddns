@@ -67,9 +67,15 @@ miniddns instead:
 ```bash
 make                 # dynamic build (development / self-test)
 make static          # static artifact; requires musl-gcc or ZIG_TARGET (≤500 KB budget)
-make test            # unit tests + TLS mock integration tests
-make test-asan       # unit + integration tests under ASan/UBSan
-make soak            # short RSS/CPU/zero-write soak gate (60 s by default)
+make test            # unit tests + TLS mock integration + real-netlink event tests
+make test-asan       # the same suites under ASan/UBSan
+make test-event      # event loop test alone; a missing user+net namespace is a failure
+make soak            # short RSS/CPU/zero-write soak gate on the dynamic build (60 s)
+make soak-musl       # the same gate on the static musl artifact (re-run after a Zig bump)
+make soak-accept     # design §14.4 acceptance soak: one write per address change (1 h x 2)
+# The namespace tests skip on hosts without a private namespace. CI sets
+# MINIDDNS_TEST_STRICT=1 (a missing namespace fails) and MINIDDNS_NS_SUDO=1 (allow
+# `sudo unshare` where unprivileged user namespaces are confined).
 make spec-check      # specification consistency (defaults / cross refs / symbols / install paths)
 make verify-units    # systemd template vs. generated unit
 make dist            # dist/miniddns-$(VERSION)-$(ARCH)-musl/

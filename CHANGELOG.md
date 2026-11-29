@@ -10,33 +10,35 @@
 
 ### Fixed
 
-- docs: rc4 production verification of the v1.3.1 netlink fix recorded (per-cycle 10.4 ms, per-RA 0.2 ms, about 1.4 s CPU per 24 h projected on the production host).
-- netlink: normalise `IFA_F_DEPRECATED` from `IFA_CACHEINFO.ifa_prefered == 0` for IPv6 addresses (spec v1.3.1). The kernel clears the flag before the first `RTM_NEWADDR` of every RA lifetime update and re-sets it in `addrconf_verify()`, so the transient message missed the layer-1 fingerprint and armed the debounce on each RA (measured on the production host: about 0.8 ms plus a rescan per RA, ~87 RA/h). A unit test now replays the captured three-message burst.
-- daemon: schedule retries after the boot cycle (including clock-guard 30 s retries) and install signals before boot; the first backoff step is now really 5 s.
-- daemon: ignore and log SIGHUP, handle poll/signalfd/timerfd errors, and remove duplicate overflow resync/logging.
-- config/CLI: explicit missing `-c` paths and config errors return the documented exit codes; `--config=` is rejected; `$LOGS_DIRECTORY/` is expanded for `log_file`; FQDN trailing dots and empty external echo URLs are rejected.
-- TLS/HTTP: pin TLS 1.2, initialize `soerr`, make `connect_timeout_ms` cover the handshake, reject framing headers in extra headers, stop at Content-Length/chunked completion, and reject close-delimited bodies without TLS close_notify.
-- logging: cap every line at 1024 bytes with `truncated=1`; detect success is debug so steady state remains two info lines per cycle.
-- build/release: fail `LIBC=musl` without a musl toolchain; verify ELF arch/size, CA provenance and artifact permissions; add OpenWrt `PKG_SOURCE` source tarball/metadata; create the tag only after all builds pass; install license files from both installers.
-- tests: add daemon scheduling/SIGHUP tests, real netlink decode and ENOBUFS tests, keep-alive/truncation/timeout tests, ASan integration coverage and a short soak/resource gate.
-
-### Changed
-
-- docs: spec v1.3.1 amendment; musl gates calibrated from the rc3 production host (`VmRSS` 520 KiB, `RssAnon` 168 KiB, `VmPeak` 780 KiB); documented that cgroup `MemoryPeak` on systemd >= 254 includes `systemd-executor`, the per-cycle cost breakdown (ECDSA chain with a P-384 root) and the RA-rate dependent 24 h CPU budget.
-- v1.3 CPU & memory governance (`docs/design-v1.3-baseline.md`, synced to `docs/design.md`):
-  - Netlink layer-1 filter (`mn_nl_drain_filtered`) suppresses IPv6 RA `IFA_CACHEINFO` lifetime refreshes and excluded/non-global/tentative/temporary noise while preserving allowed-interface `IFF_UP`/`IFF_RUNNING` carrier flips for NAT hosts; layer-2 local snapshot diff skips spurious `reason=event` cycles without perturbing retry backoff state.
-  - Per-cycle IP detection family caching (`mn_detect_ipv4`/`mn_detect_ipv6`), BearSSL default 64-bit RSA/ECDSA verification (`i62`), and Cloudflare dual-stack `A+AAAA` single-cycle discover consolidation (`per_page=100` with automatic typed fallback on `total_pages > 1`); `cycle end` now appends `reason=` and `tls=`.
-  - Eliminated transient large file allocations (`mn_checked_open`, 4 KiB streaming CA loader, 576 B stack token-file read, exact-size single-pass config read) and added glibc `mallopt(M_MMAP_THRESHOLD, 16 KiB)` / `malloc_trim(0)` heap trimming.
-  - Reduced `[stack] Rss` to `<= 32 KiB` by moving `struct app`, `struct mn_tls` (wiped with `mn_secure_zero`), 32 KiB netlink buffers, and transient `mn_addr_set` off the main thread stack, and added `mn_http_parse_in_place()` to avoid duplicate HTTP response body allocations.
-  - Build/soak baseline: `OPT=-Os` for `src/`, `OPT_VENDOR=-O2` for BearSSL, stripped glibc/musl `dist` binaries, `libc=` in `--version`, and dual-track `scripts/soak.py` using `token_file` + full CA bundle + `smaps [stack] Rss`.
-- Version namespaces clarified: `docs/design.md` v1.2 is the design specification version, not a software release. Local `make` now reports `0.0.0-dev`; only the release workflow injects `VERSION=X.Y.Z`. Earlier references to "1.2.0" as a software version were a mistake (the historical commit subject below is kept verbatim).
+- daemon: service timers (debounce deadline and hard cap, retry, fallback) before draining the netlink socket. A sustained event storm could previously keep the loop busy and starve all three.
+- daemon: refuse a symlink at the lock file path with `lock_symlink_rejected` (`O_NOFOLLOW`; measured on Linux 6.12 for dangling and regular targets alike).
+- daemon: a SIGHUP, a re-armed timerfd and the "no local address change" skip no longer bypass the timer and netlink branches of the event-loop wake-up.
+- netlink: the message walk stops explicitly on a final message whose aligned length exceeds the remaining bytes. The remainder is unsigned (clang `-Wsign-compare`); only the intermediate revision that kept `NLMSG_NEXT()` with an unsigned remainder wrapped around and read past the datagram into stale buffer content (the released `int` form stopped safely). The unit test fails on that intermediate form.
+- daemon: a `POLLERR` on the netlink socket no longer exits the process. The kernel sets `sk_err=ENOBUFS` and wakes the poller when the receive queue overflows, so the socket is drained as usual and the `ENOBUFS` path clears the pending window and resyncs from a full dump (design §05.2). Previously that branch was unreachable and a real overflow terminated the daemon with exit 1.
+- scheduler: a `Retry-After` HTTP-date must be a complete date in `GMT`/`UTC`: the obsolete two-digit year, trailing garbage, a trailing zone offset (`GMT+0200`) and a day the month does not have (`31 Jun`, `29 Feb` in a common year) fall back to the backoff sequence instead of silently shifting the retry, while the epoch and a leap-year `29 Feb` are honoured (design §05.5).
+- build: `make soak` creates the CA snapshot when it is missing (`make ca-refresh`) instead of failing on a clean checkout, and refuses a non-default `SOAK_BINARY`, which would ignore the LD_PRELOAD mock and let the daemon talk to the real providers. `make soak-accept` takes `SOAK_ACCEPT_INTERVAL` (a 150 s run needs 10 s cycles to fit six address changes) and no soak target builds an unused `redirect.so` any more.
+- build: `make soak`, `soak-musl`, `soak-accept` and `test-event` build the in-tree binary only when `SOAK_BINARY` is the default; with an explicit `SOAK_BINARY` (a dist artifact) they used to depend on `all`, which recompiled `build/` with dynamic flags right after a static `make dist` and silently replaced that binary.
+- build: fix the two `-Wsign-compare` warnings reported by clang; CI and the release workflow build with `-Werror`, so "zero warnings" is now an enforced gate.
 
 ### Added
 
-- Automated release pipeline: tag creation, CI/CD build, generated changelog and GitHub Release publishing, for stable (`X.Y.Z`) and release-candidate (`X.Y.Z-rcN`) versions. See `docs/RELEASE_PROCESS.md`.
-- Release artifacts now explicitly bundle the static binary, configuration examples, the install script and systemd/OpenWrt service configuration examples; the manifest is verified by `scripts/verify_release_artifacts.py`.
-- Multi-platform packaging: eight Linux tarballs (x86/x64/arm32/arm64 × musl/glibc) built with Zig cross compilation; musl builds are static, glibc builds are dynamic. See `docs/RELEASE_PROCESS.md`.
-- Each tarball is now a self-contained install prefix (`README.md`, `bin/`, `conf/`, `examples/`, `install.sh`, `systemd/`, `openwrt/`, `ca/`, `doc/`, `LICENSES/`, `SHA256SUMS`). Only tarballs and the aggregate `SHA256SUMS` are published as release assets; installation and configuration files are no longer uploaded loose.
+- tests: real-netlink event-driven integration test (`tests/event_harness.py`, `make test-event`) covering the debounce window and hard cap, excluded-interface noise, link down/up, the fallback timer, the zero-write invariant and the write memo against the TLS mock. It runs in a private pid+mount+net namespace and refuses to start unless both the network and the mount namespace differ from the launcher's (so a lost `unshare` flag can never touch host interfaces, port 443 or `/etc/hosts`); `MINIDDNS_NS_SUDO=1` allows a `sudo -n unshare` fallback where unprivileged user namespaces are confined (CI sets it). `make test` reports a missing namespace as SKIP; `MINIDDNS_TEST_STRICT=1` (CI) turns it into a failure.
+- tests: design §14.4 acceptance soak (`scripts/soak_event.py`, `make soak-accept`): exactly one write per address change, one discover GET and two info lines per cycle, memory and CPU gates, once per `write_memo_ms` configuration.
+- tests: the CA whitelist and streaming-loader unit checks create their own fixtures, so the full suite runs on a clean checkout; without the untracked `ca/` snapshot six checks used to disappear silently (the suite still reported "0 failures").
+- tests: the event harness proves the excluded-interface case through the layer-1 debug counters (`netlink filtered ... noise=`, no `cycle skip reason=no_local_addr_change`) instead of only asserting that no write happened, and it keeps the scratch directory with the daemon log of a failed run.
+- soak: the §14.4 acceptance soak gates CPU per cycle (`cycles x 100 ms + 2 s`); the previous wall-clock formula allowed 90 s of CPU on the default 1 h run, which no realistic regression could exceed.
+- build/CI: `make soak-musl` runs the resource gate on the static musl artifact inside a private namespace and refuses a binary that does not report `libc=musl`; CI and the release workflow run it on the x64 musl package. The musl allocator comes from the Zig toolchain: with Zig 0.17.1 the same source grows by about 13 KiB per cycle and fails every memory limit.
+- CI: clang build and test step as a zero-warning gate; the event tests fail instead of skipping in CI (`MINIDDNS_TEST_STRICT=1`).
+
+### Changed
+
+- docs: specification v1.3.2 (`docs/design.md`): timer-before-netlink rule, lock file symlink policy, `Retry-After` validation, the new test and soak entries, the toolchain sensitivity note in §14.5 with 24 h production figures for 0.0.1-rc4, and the TLS suite evaluation in §16. Revision v1.3.3 records the review follow-ups (netlink `POLLERR` resync, complete `Retry-After` validation, self-contained CA fixtures, per-cycle CPU gate, `make soak` prerequisites). No configuration change.
+- docs: `docs/DELIVERY.md` refreshed from the 0.0.1-rc1 figures to the current tree; the hand-written summary of the release candidates moved out of `[Unreleased]`.
+
+### Documentation
+
+- docs: rc4 production verification of the v1.3.1 netlink fix recorded (per-cycle 10.4 ms, per-RA 0.2 ms, about 1.4 s CPU per 24 h projected on the production host); independent review of the v1.3.2 changes and its fixes.
+
 
 <!-- generated-release-sections -->
 
@@ -105,6 +107,42 @@
 - build: package eight Linux variants as self-contained tarballs (34521be)
 - chore(release): update changelog for 0.0.1-rc1 (a73b90e)
 - ci: add automated release pipeline and enforce the release artifact manifest (4ded7c5)
+
+
+## [0.0.1-rc1 … rc4] — curated summary of the release-candidate line
+
+> Hand-written summary of the changes that the per-tag sections above list as commits.
+> It used to sit under `[Unreleased]` and is parked here so that `[Unreleased]` only
+> lists what no tag contains yet.
+
+### Fixed
+
+- netlink: normalise `IFA_F_DEPRECATED` from `IFA_CACHEINFO.ifa_prefered == 0` for IPv6 addresses (spec v1.3.1). The kernel clears the flag before the first `RTM_NEWADDR` of every RA lifetime update and re-sets it in `addrconf_verify()`, so the transient message missed the layer-1 fingerprint and armed the debounce on each RA (measured on the production host: about 0.8 ms plus a rescan per RA, ~87 RA/h). A unit test now replays the captured three-message burst.
+- daemon: schedule retries after the boot cycle (including clock-guard 30 s retries) and install signals before boot; the first backoff step is now really 5 s.
+- daemon: ignore and log SIGHUP, handle poll/signalfd/timerfd errors, and remove duplicate overflow resync/logging.
+- config/CLI: explicit missing `-c` paths and config errors return the documented exit codes; `--config=` is rejected; `$LOGS_DIRECTORY/` is expanded for `log_file`; FQDN trailing dots and empty external echo URLs are rejected.
+- TLS/HTTP: pin TLS 1.2, initialize `soerr`, make `connect_timeout_ms` cover the handshake, reject framing headers in extra headers, stop at Content-Length/chunked completion, and reject close-delimited bodies without TLS close_notify.
+- logging: cap every line at 1024 bytes with `truncated=1`; detect success is debug so steady state remains two info lines per cycle.
+- build/release: fail `LIBC=musl` without a musl toolchain; verify ELF arch/size, CA provenance and artifact permissions; add OpenWrt `PKG_SOURCE` source tarball/metadata; create the tag only after all builds pass; install license files from both installers.
+- tests: add daemon scheduling/SIGHUP tests, real netlink decode and ENOBUFS tests, keep-alive/truncation/timeout tests, ASan integration coverage and a short soak/resource gate.
+
+### Changed
+
+- docs: spec v1.3.1 amendment; musl gates calibrated from the rc3 production host (`VmRSS` 520 KiB, `RssAnon` 168 KiB, `VmPeak` 780 KiB); documented that cgroup `MemoryPeak` on systemd >= 254 includes `systemd-executor`, the per-cycle cost breakdown (ECDSA chain with a P-384 root) and the RA-rate dependent 24 h CPU budget.
+- v1.3 CPU & memory governance (`docs/design-v1.3-baseline.md`, synced to `docs/design.md`):
+  - Netlink layer-1 filter (`mn_nl_drain_filtered`) suppresses IPv6 RA `IFA_CACHEINFO` lifetime refreshes and excluded/non-global/tentative/temporary noise while preserving allowed-interface `IFF_UP`/`IFF_RUNNING` carrier flips for NAT hosts; layer-2 local snapshot diff skips spurious `reason=event` cycles without perturbing retry backoff state.
+  - Per-cycle IP detection family caching (`mn_detect_ipv4`/`mn_detect_ipv6`), BearSSL default 64-bit RSA/ECDSA verification (`i62`), and Cloudflare dual-stack `A+AAAA` single-cycle discover consolidation (`per_page=100` with automatic typed fallback on `total_pages > 1`); `cycle end` now appends `reason=` and `tls=`.
+  - Eliminated transient large file allocations (`mn_checked_open`, 4 KiB streaming CA loader, 576 B stack token-file read, exact-size single-pass config read) and added glibc `mallopt(M_MMAP_THRESHOLD, 16 KiB)` / `malloc_trim(0)` heap trimming.
+  - Reduced `[stack] Rss` to `<= 32 KiB` by moving `struct app`, `struct mn_tls` (wiped with `mn_secure_zero`), 32 KiB netlink buffers, and transient `mn_addr_set` off the main thread stack, and added `mn_http_parse_in_place()` to avoid duplicate HTTP response body allocations.
+  - Build/soak baseline: `OPT=-Os` for `src/`, `OPT_VENDOR=-O2` for BearSSL, stripped glibc/musl `dist` binaries, `libc=` in `--version`, and dual-track `scripts/soak.py` using `token_file` + full CA bundle + `smaps [stack] Rss`.
+- Version namespaces clarified: `docs/design.md` v1.2 is the design specification version, not a software release. Local `make` now reports `0.0.0-dev`; only the release workflow injects `VERSION=X.Y.Z`. Earlier references to "1.2.0" as a software version were a mistake (the historical commit subject below is kept verbatim).
+
+### Added
+
+- Automated release pipeline: tag creation, CI/CD build, generated changelog and GitHub Release publishing, for stable (`X.Y.Z`) and release-candidate (`X.Y.Z-rcN`) versions. See `docs/RELEASE_PROCESS.md`.
+- Release artifacts now explicitly bundle the static binary, configuration examples, the install script and systemd/OpenWrt service configuration examples; the manifest is verified by `scripts/verify_release_artifacts.py`.
+- Multi-platform packaging: eight Linux tarballs (x86/x64/arm32/arm64 × musl/glibc) built with Zig cross compilation; musl builds are static, glibc builds are dynamic. See `docs/RELEASE_PROCESS.md`.
+- Each tarball is now a self-contained install prefix (`README.md`, `bin/`, `conf/`, `examples/`, `install.sh`, `systemd/`, `openwrt/`, `ca/`, `doc/`, `LICENSES/`, `SHA256SUMS`). Only tarballs and the aggregate `SHA256SUMS` are published as release assets; installation and configuration files are no longer uploaded loose.
 
 
 ## [Implementation baseline] — 2026-11（对应设计规格 v1.2，非软件版本号）

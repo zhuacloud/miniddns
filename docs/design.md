@@ -263,6 +263,7 @@ miniddns-$(VERSION)-linux-<arch>-<libc>/   # 完整清单以 §13.3 为准（单
 | **token 文件** | **禁止**（`st_uid/mode` 看着安全、实际指向别处是典型绕过手法） | `O_RDONLY\|O_NOFOLLOW\|O_CLOEXEC` | 必须 `S_ISREG`；≤ 256 KiB；单行；读入后清零缓冲前不打印 |
 | **配置文件**（含 `--config`） | 允许 | 先 `realpath()`，再 `open(O_RDONLY\|O_CLOEXEC)`，`fstat()` 校验**目标** | 目标 `S_ISREG`；≤ 256 KiB；目标属主 root（可用 `--allow-non-root-owner`）；目标 `st_mode & (S_IWGRP\|S_IWOTH)` 必须为 0 |
 | **CA bundle** | **必须允许**（§03 表中 3–6 多为符号链接） | 同上：`realpath()` + `open` + `fstat()` | 目标 `S_ISREG`；≤ 2 MiB；目标属主 root（同上可覆盖）；目标不得 group/world 可写。**额外**：`realpath()` 结果必须落在白名单目录内（`/etc/`、`/usr/share/`、`<root>/`），防止 `ca_bundle` 被指向 `/tmp` |
+| **lock 文件**（`lock_file`，默认 `$RUNTIME_DIRECTORY/<instance>.lock`） | **禁止** | `O_RDWR\|O_CREAT\|O_NOFOLLOW\|O_CLOEXEC`：末级符号链接（含悬空链接）一律 `ELOOP`，与是否带 `O_CREAT` 无关（Linux 6.12 实测；仅当 `O_CREAT\|O_EXCL` 时才返回 `EEXIST`） | `flock(LOCK_EX\|LOCK_NB)`；无属主/权限要求（目录归服务用户）。符号链接 → `lock_symlink_rejected`，启动失败（v1.3.2） |
 
 统一规则（三类都要）：
 
@@ -469,7 +470,7 @@ main()
 | 顺序 | **先 bind 订阅，再发 `RTM_GETADDR` dump**。反过来会丢失两者之间的变化 |
 | dump | `RTM_GETADDR` + `NLM_F_REQUEST\|NLM_F_DUMP`，`nlmsg_seq` 唯一；用 `NLMSG_DONE`/`NLMSG_ERROR` 终止；后续收到 `nlmsg_seq` 不同的事件即进入事件模式。启动时**额外**发一次 `RTM_GETLINK` 建 `ifindex → {ifname, IFF_UP\|IFF_RUNNING}` 表 |
 | 接收缓冲 | 请求 `SO_RCVBUF = 1 MiB`，但**必须 `getsockopt` 读回实际值**：无 `CAP_NET_ADMIN` 时不能用 `SO_RCVBUFFORCE`，内核会将它钳到 `2 × net.core.rmem_max`（常见发行版默认 ~416 KiB）。实际值 < 256 KiB → `warn rcvbuf_actual=<n> hint=net.core.rmem_max`，但不终止 |
-| 读取 | 每次 `recvmsg` 读 32 KiB，循环 `NLMSG_OK` 遍历。必须处理消息被拆分（`NLMSG_DONE` 之外的截断靠 buffer 大小避免） |
+| 读取 | 每次 `recvmsg` 读 32 KiB，循环 `NLMSG_OK` 遍历。必须处理消息被拆分（`NLMSG_DONE` 之外的截断靠 buffer 大小避免）；遍历使用无符号剩余长度并以显式判断停止——末条消息按 4 字节对齐后的长度超过剩余字节即停止，不得依赖 `NLMSG_NEXT` 把有符号长度减成负数（无符号下会回绕并越过数据报读入陈旧缓冲，v1.3.2）。**接收错误不得终止进程（v1.3.3）**：内核 `netlink_overrun()` 在队列溢出时置 `sk_err=ENOBUFS` 并唤醒 poller，`ppoll` 因此返回 `POLLERR`；该错误在 `recvmsg()` 取走前一直存在，所以 netlink fd 的 `POLLERR` 必须照常排空（`POLLIN\|POLLERR` 都进入 drain），`recvmsg` 返回 `ENOBUFS` 时置 `overflow=1`（见下），只有 `POLLNVAL`/`POLLHUP` 才致命。把 `POLLERR` 当致命会让 §05.2 的「事件丢失 → 全量重同步」分支永远走不到 |
 | 关注的事件 | `RTM_NEWADDR`、`RTM_DELADDR`、`RTM_NEWLINK`、`RTM_DELLINK`；收到 LINK 类事件时刷新 ifindex 表（`ifname`/`IFF_UP`） |
 | 解码内容 | `ifaddrmsg`{family, prefixlen, flags, scope, index} + attrs：`IFA_ADDRESS`、`IFA_LOCAL`、`IFA_FLAGS`（32 位，优先于 `ifa_flags` 那 8 位）、`IFA_CACHEINFO`（valid/preferred lifetime）、`IFA_LABEL`（**仅 IPv4 存在**，仅用作冗余校验；接口名一律 `if_indextoname(ifa_index)`） |
 | DEPRECATED 归一化 `v1.3.1` | 解码 `AF_INET6` 地址时，若带 `IFA_CACHEINFO` 且 `ifa_prefered == 0`，则**无条件视为含 `IFA_F_DEPRECATED`**（只置位、不清除；IPv4 不处理）。原因：内核 `addrconf_prefix_rcv_add_addr()` 在每次 RA 生命周期更新时先清除 `IFA_F_DEPRECATED` 并发出第一条 `RTM_NEWADDR`，随后 `addrconf_verify()` 对 `prefered_lft == 0` 的地址重新置位并发出第二条；第一条消息（`IFA_FLAGS` 无 DEPRECATED、`ifa_prefered=0`）与 dump 路径（`inet6_fill_ifaddr()` 原样输出 `ifa->flags`）的指纹不一致，会让 §05.3 的 RA 过滤在每个 RA 上漏判并触发 debounce。归一化后事件与 dump 描述同一有效状态；真实的状态转换（两个方向）仍改变指纹 |
@@ -490,6 +491,7 @@ main()
 - 连续事件导致 deadline 不断后移时，设硬上限 `max_defer = 10 × debounce_ms`，超时强制执行（防止 ISP 抖动导致永不执行）
 - 兜底 timer 到期时若 `pending=1`，直接执行 cycle 并清 pending
 - debounce 计时器与 retry 计时器**共用一个 timerfd**（只存一个"最近到期"）；每次重新设定前先 `timerfd_settime` 覆盖旧值，避免两个定时源互相看不到对方
+- **事件循环先处理 timerfd，再排空 netlink**（v1.3.2）：每次唤醒按「signalfd → timerfd → netlink」的顺序处理。若先排空 netlink 并直接回到 `ppoll`，持续的事件风暴（内核队列里总有新消息）会让 debounce 到期、硬上限、retry 与兜底 timer 永远得不到检查；任何分支都不得用 `continue` 跳过其后的分支——SIGHUP 只记录不退出、timerfd 被重臂后读到 `EAGAIN`、v1.3 的「本地地址未变化」跳过，三者都必须继续处理后面的定时器与 netlink 分支（v1.3.2）。netlink 分支只负责把事件并入 debounce 窗口，也不得在未执行 cycle 时改写退避状态
 - `debounce_ms=0` 不允许（下限 100）；若未来要支持"立即执行"，用 `debounce_ms=100` 表达
 
 ### 05.4 cycle 伪代码（Provider 无关）
@@ -551,7 +553,7 @@ Cloudflare 的 `GET /dns_records` 有秒级缓存。若刚 PATCH 完就立刻 di
 | --- | --- |
 | cycle 全部成功（`fail == 0`） | 清空退避计数；等待下一次事件或 `interval_fallback` |
 | 任一记录失败 | 按 `retry_backoff` 序列预约一次 retry：`delay = (interval_fallback == 0) ? backoff : min(backoff, interval_fallback)`。**`interval_fallback=0` 绝不能算成 delay=0**（那会 disarm timerfd，失败后永不再试） |
-| `HTTP 429` 且带 `Retry-After` | 用 `Retry-After` 覆盖退避（秒或 HTTP-date 两种格式都要支持；超出 `[1, 86400]` 则钳制） |
+| `HTTP 429` 且带 `Retry-After` | 用 `Retry-After` 覆盖退避（秒或 HTTP-date 两种格式都要支持；超出 `[1, 86400]` 则钳制）；HTTP-date 仅接受 `GMT`/`UTC`，且**整串必须是合法的 RFC 1123 日期**：时/分/秒越界、未知月份、该月不存在的日期（含闰年）、尾随垃圾或时区偏移（如 `GMT+0200`）一律按无效处理，即忽略 `Retry-After` 走退避序列（v1.3.2 / v1.3.3） |
 | `E_TLS_CERT` | 不快速重试（不会自愈）。按退避最大档重试，并保证日志打 error 级 |
 | `E_TLS_TIME` 且时钟未同步 | 走时钟守卫路径（§05.6） |
 | `E_HTTP_STATUS` 且 `http_status` 为 4xx（除 429） | 配置/token 问题，不自愈 → 用最大退避档，log error |
@@ -1561,11 +1563,11 @@ This bundle is a FALLBACK. Prefer the system store when available.
 | `ipv6_classify` | `2000::/3` 内外、`::ffff:1.2.3.4`、`64:ff9b::1`、`fec0::1`、`100::1`、`2001:db8::1` 各一例 |
 | `ipv6_filter` | 构造 `ifaddrmsg`+`IFA_FLAGS` 二进制样本：temporary / deprecated / tentative / dadfailed / valid_lft=0 各一例必须被剔除；**构造不含 `IFA_LABEL` 的 IPv6 消息**，断言 `iface_exclude` 仍生效（`if_indextoname` 路径） |
 | `iface_up` | `IFF_UP=0` 的接口即使有 global 地址也必须被剔除（§06.3） |
-| `nl_decode` / `nl_ra_filter` | 构造 `ifaddrmsg` + `IFA_ADDRESS`/`IFA_FLAGS`/`IFA_CACHEINFO` 消息：`IFA_FLAGS`(32 位) 覆盖 `ifa_flags`；`ifa_prefered == 0` 的 IPv6 地址归一化出 `IFA_F_DEPRECATED`，`ifa_prefered > 0` 与 IPv4 不改写（v1.3.1）；经 `socketpair` 驱动 `mn_nl_drain_filtered()`：RA 纯生命周期刷新 → 0；**现网抓取的三消息 RA 突发**（preferred 地址刷新 + deprecated 地址的“清除/重置 DEPRECATED”对）→ 0；deprecated 与 preferred 两个方向的转换、`valid_lft=0` → 1；排除接口 / 链路本地 / `TENTATIVE` / `TEMPORARY` → 0；未知 ifindex fail-open → 1；`IFF_RUNNING` 翻转 → `carrier_changed=1` |
+| `nl_decode` / `nl_ra_filter` | 构造 `ifaddrmsg` + `IFA_ADDRESS`/`IFA_FLAGS`/`IFA_CACHEINFO` 消息：`IFA_FLAGS`(32 位) 覆盖 `ifa_flags`；`ifa_prefered == 0` 的 IPv6 地址归一化出 `IFA_F_DEPRECATED`，`ifa_prefered > 0` 与 IPv4 不改写（v1.3.1）；经 `socketpair` 驱动 `mn_nl_drain_filtered()`：RA 纯生命周期刷新 → 0；**现网抓取的三消息 RA 突发**（preferred 地址刷新 + deprecated 地址的“清除/重置 DEPRECATED”对）→ 0；deprecated 与 preferred 两个方向的转换、`valid_lft=0` → 1；排除接口 / 链路本地 / `TENTATIVE` / `TEMPORARY` → 0；未知 ifindex fail-open → 1；`IFF_RUNNING` 翻转 → `carrier_changed=1`；经 `socketpair` 先后投递两个数据报，第二个以未对齐长度的消息结尾：遍历必须在该消息后停止，不得把第一个数据报留在缓冲里的陈旧消息当作新消息解码（v1.3.2） |
 | `http_parse` | 200 带 Content-Length；200 无 Content-Length（EOF）；**chunked（含分块到达、带 ext、空 trailer）**；头超限；body 超限；`Transfer-Encoding: gzip`；`Content-Encoding: gzip`；`Retry-After` 秒与 HTTP-date 两种 |
 | `ca_load` | tests/fixtures 里的 3 张 PEM：正常加载；坏 base64 跳过并计数；空文件报错；非 PEM 报错；**CA 路径为符号链接**时加载成功；arena 两段式布局后指针仍有效（ASan 下验） |
 | `json_util` | 取 `result[0].id`；取 `errors[0].message`（含 `\"`/`\uXXXX`）；缺字段；`success=false`；超长 message 截断 |
-| `backoff` | 序列推进与上限；成功重置；`Retry-After` 覆盖；**`interval_fallback=0` 时仍按 backoff 设定定时器**（不得为 0）；钳制到 `[1,86400]` |
+| `backoff` | 序列推进与上限；成功重置；`Retry-After` 覆盖；**`interval_fallback=0` 时仍按 backoff 设定定时器**（不得为 0）；钳制到 `[1,86400]`；HTTP-date 的非 GMT/UTC 时区、时分秒越界、未知月份 → 无效（v1.3.2）；尾随时区偏移/垃圾、该月不存在的日期（`31 Jun`、平年 `29 Feb`）→ 无效，闰年 `29 Feb` 与 epoch `01 Jan 1970` 有效（v1.3.3） |
 | `debounce` | 单次事件 → 1.5 s 后执行；连续事件 → 滑窗重置；**持续事件 → 硬上限 15 s 后强制执行**；timer 到期遇上 `pending=1` → 立即执行并清 pending |
 | `log_fold` | 同类 info 连续 10 次 → 1 行 `repeat=10`；残余在 cycle 结束时冲刷；`action=update` 永不折叠；`<PRI>` 与 `level=` 一致 |
 | `memo` | `write_memo_ms` 内相同 IP 命中 → 跳过 discover；窗口过后照常 discover；进程重启后为空 |
@@ -1588,6 +1590,8 @@ This bundle is a FALLBACK. Prefer the system store when available.
 - [ ] 每个 cycle **恰好一次** discover GET（mock 计数器），且无任何写请求（IP 未变）
 - [ ] 多记录部分失败：一条返回 500、一条正常 → 断言 `ok=1 fail=1`，正常那条仍被更新
 - [ ] `--once` 与运行中实例并发 → 断言第二个进程因 flock 失败而退出（退出码 0 + `lock held` 日志）
+- [ ] **事件驱动（真实 netlink，`tests/event_harness.py`，v1.3.2）**：在用户+网络命名空间里用 dummy/veth 接口制造真实的 `RTM_NEWADDR/DELADDR/NEWLINK`，对本地 TLS mock 断言：单次地址事件后 ≤ 3 s 发出首个写请求且 body 为探测到的地址；相隔 1 s 的两次事件只触发 1 个 cycle（滑窗）且选到序最小的地址（§06.4）；每 0.5 s 一个事件持续 20 s 时在 10 × debounce 处强制执行（硬上限）；被排除接口上的噪声不触发 cycle，且必须由 layer-1 过滤丢弃——断言 `netlink filtered ... noise=` 计数增长且没有 `cycle skip reason=no_local_addr_change`（否则 layer-2 快照比对会把用例蒙过去，v1.3.3）；接口 down 时零请求且不删除远端记录，接口 up 后 ≤ 3 s 恢复写入；兜底 timer 周期触发；IP 不变时每 cycle 恰好一次 discover GET、零写入、info 级日志只有 `cycle start`/`cycle end`；write memo 抑制紧随成功写入的重复 PATCH；SIGTERM 退出码 0。`make test` 在无命名空间的主机上报告 SKIP，CI 设 `MINIDDNS_TEST_STRICT=1` 把 SKIP 判为失败；失败时 harness 保留调试目录（含守护进程日志） |
+- [ ] lock 文件路径为符号链接 → 拒绝启动（`lock_symlink_rejected`，§03）
 - [ ] IP 未变化时，断言**零次写入请求**（本项目的核心正确性）
 
 ### 14.3 故障注入
@@ -1601,7 +1605,7 @@ This bundle is a FALLBACK. Prefer the system store when available.
 | 系统时间回退到 1970 | 时钟守卫生效，30 s 重试，日志区分 `tls_time` |
 | CA 文件被替换成坏内容 | 重载失败 → 保留旧锚点 + error 日志，后续请求仍可用旧 CA |
 | CA 文件 mtime 变化但内容相同 | 重载成功（无害） |
-| netlink 队列溢出 | 无法直接注入；用单元测试覆盖 `ENOBUFS` 分支返回值 |
+| netlink 队列溢出 | 无法直接注入；用单元测试覆盖 `ENOBUFS` 分支返回值。v1.3.3 修正了 poll 路径——`POLLERR`（内核 `netlink_overrun()` 置 `sk_err` 后 poll 返回）不再终止进程，而是排空 socket 并走全量 resync；真实队列溢出仍**未做故障注入** |
 | 两个实例同时启动 | 第二个 flock 失败 → 退出码 0 + info 日志 |
 | 配置文件属主非 root / 可写 | 拒绝启动，错误信息明确指出哪个文件哪个原因 |
 | CA / 配置为符号链接（指向 root 属主、非全局可写的目标） | **正常启动**（§03 分级策略；RHEL/Alpine 实际场景） |
@@ -1616,8 +1620,11 @@ This bundle is a FALLBACK. Prefer the system store when available.
 - 期间执行 6 次 `ip addr add/del` → 断言恰好 6 次写入
 - 额外断言：**每 cycle 一行 discover GET / 每 cycle 两行 info**（§10.3 的噪声控制必须可度量）
 - 内存专项：`write_memo_ms=0` 与 `=60000` 两种配置下各跑 1 h，确认 memo 无累积（上限 = 记录数）
-- 自动化入口：`make soak`（默认 60 s 冒烟）；完整验收用
-  `python3 scripts/soak.py --seconds 86400 --interval 60`，脚本会检查零写入、cycle 数、RSS/峰值/CPU 阈值。
+- 自动化入口：
+  - `make soak`（默认 60 s）：glibc 动态版、地址始终不变的冒烟门禁，只覆盖「零写入 / cycle 数 / §14.5 阈值」；
+  - `make soak-musl`（默认 120 s，`--strict`）：对 musl 静态产物执行同一套门禁（静态版无法 `LD_PRELOAD`，改用私有命名空间内的 `/etc/hosts`）；CI 与发布流程对 `make dist` 的 x64 musl 产物执行，升级 `ZIG_VERSION` 前必须重跑（§14.5 工具链敏感性）；
+  - **`make soak-accept`**（`scripts/soak_event.py`，默认每种配置 1 h；`SOAK_ACCEPT_SECONDS=86400` 即每种 24 h、合计约 48 h）：本节的完整验收。真实命名空间接口 + 有状态 mock（discover 返回最后一次写入的内容），自动完成上面的 6 次加删地址并断言**恰好 6 次写入、每次 ≤ 3 s**、每 cycle 恰好一次 discover GET 与两行 info、预热后 `RssAnon` 波动 < 64 KiB，并对 `write_memo_ms=0` 与 `=60000` 各跑一遍。`make soak-accept` 自带 `--strict`：没有私有命名空间，或运行时长放不下所请求的地址变化次数，都判为失败。脚本为每个地址变化预留 `interval + debounce + 2` s，并在首尾各留 `2 × interval` 的稳态窗口，所以 60 s 周期至少要跑 1 h（每种配置），短时验证需显式降低 `SOAK_ACCEPT_INTERVAL`（例如 `SOAK_ACCEPT_SECONDS=150 SOAK_ACCEPT_INTERVAL=10` 恰好放得下 6 次）。CPU 门禁按 cycle 计（`cycles × 100 ms + 2 s`）：mock 本地握手的单 cycle 约 5–10 ms，按墙钟时长线性放宽的写法在长跑时等于没有门禁（v1.3.3）。
+  - 执行记录：截至 v1.3.2（2026-11-29），`soak_event.py` 只做过短时验证（两种 memo 配置各 2–3 分钟，结果见 `docs/DELIVERY.md`），**24 h 验收运行尚未执行**。
 
 ### 14.5 资源验收阈值 `门禁`
 
@@ -1640,6 +1647,8 @@ systemctl show -p CPUUsageNSec -p MemoryPeak miniddns
 >
 > 1. systemd ≥ 254 的 cgroup `MemoryPeak` 包含 `systemd-executor` 搭建沙箱的瞬时开销（同一加固集合下 `/bin/sleep` 亦达约 2.3 MiB），峰值门禁以 `VmHWM` 为准。
 > 2. 24 h CPU 与 RA 速率线性相关，预算 = `96 × 单周期 CPU + N_RA × 单次过滤 CPU`：现网 RA ≈ 2,050 次/天（设计假设约 1,200），单周期 11.4 ms（ECDSA 链含 P-384 根证书验签，是 BearSSL 0.6 通用实现的固有成本），v1.3.1 修复前实测外推约 2.7 s/24 h；修复后（`0.0.1-rc4`，31 分钟窗口实测）单周期 10.4 ms、单次过滤 0.2 ms（约 1,950 次/天），外推约 1.4 s/24 h——处于目标内、硬上限内有余量；评估该门禁时必须同时报告 RA 速率。
+
+> **工具链敏感性（v1.3.2，2026-11-29 实测）**：musl 静态版的堆行为由工具链决定——Zig 0.13.0 仍使用 musl mallocng，Zig ≥ 0.17 换成 Zig 自带的 malloc。同一份源码：Zig 0.13.0 构建以 1 s 周期运行 120 个 cycle，`RssAnon` 96 KiB（5–90 s）→ 140 KiB（120 s），`VmHWM` 448–492 KiB，与 120 s 门禁的 168 KiB、现网 rc4（`0.0.1-rc4`，同一工具链）的 27.7 h 观测一致——`CPUUsageNSec` 0.68 s、`VmRSS` 512 KiB、`RssAnon` 160 KiB、`VmHWM` 512 KiB、`MemoryCurrent` 476 KiB、`NRestarts=0`；Zig 0.17.1 构建则每个 cycle 线性增长约 13 KiB（iface 模式）或 30 KiB（external 模式，两次请求），120 s 内 `RssAnon` 达 1.7–3.8 MiB 并触发全部内存门禁。valgrind（glibc 动态版，25 个 cycle）显示应用自身 442 次分配全部释放，问题不在业务代码。因此：musl 门禁必须在 `make dist` 的产物上执行（CI 与发布流程的 `make soak-musl`，并校验产物报告 `libc=musl`），**升级 `ZIG_VERSION` 之前必须重跑 ≥ 1 h 的 `make soak-musl`**；仅看 glibc 动态版的 `make soak` 不能发现这类回归。
 
 ### 14.6 代码质量门禁
 
@@ -1694,6 +1703,8 @@ systemctl show -p CPUUsageNSec -p MemoryPeak miniddns
 | 响应为 chunked/gzip 时解析失败 | 中 | §08.3 实现最小 chunked 解码；禁发 `Accept-Encoding`，非 identity 直接给 `reason=encoded_body` |
 | systemd 版本过老不支持新键 | 低 | §12.1 声明最低 248；A.5 的 verify 门禁限定在目标版本 |
 | 符号链接策略误杀发行版 CA 路径 | 中 | §03 分级策略：CA/conf 允许并校验目标，token 禁跟随；§14.3 有注入用例 |
+| TLS 套件保留 BearSSL full 列表（含非 PFS 的 RSA 密钥交换与 CBC 套件） | 低 | 已评估（v1.3.2）：仅启用 TLS 1.2，套件由服务端选择；Cloudflare 与三个默认 echo 端点均选 ECDHE+AEAD，中间人不持有有效证书就无法强制降级。收紧为 6 个 ECDHE+AEAD 套件可以不再依赖服务端选择，但只支持 RSA 密钥交换或 CBC 的自定义 `ipv4_echo_url` 端点会握手失败，故维持 §08.1「不做算法裁剪」；如需强制 PFS，在 `tls_setup()` 调用 `br_ssl_client_set_suites()` 并重跑全部 TLS 用例 |
+| musl 静态产物的堆行为随工具链变化 | 中 | §14.5：musl 门禁在发布产物上执行（`make soak-musl`），升级 `ZIG_VERSION` 之前重跑 ≥ 1 h 的长 soak |
 
 ### 未决问题（v1 明确不做，记录在此）
 
@@ -1834,6 +1845,8 @@ root 模式（默认）：
 
 | 版本 | 变更 |
 | --- | --- |
+| 1.3.3 | 审查回写（2026-11-29，第二轮）：§05.2 netlink fd 的 `POLLERR` 不再致命，而是照常排空并由 `recvmsg` 的 `ENOBUFS` 触发全量重同步（否则 §05.2 的溢出分支在产品中不可达，溢出会直接以 exit=1 结束）；§05.5 `Retry-After` 的 HTTP-date 要求整串合法（拒绝尾随时区偏移/垃圾与该月不存在的日期，闰年与 epoch 仍接受）；§14.1 单元用例的 CA fixture 改为自包含（不再依赖未纳入版本管理的 `ca/` 快照，干净检出也跑满全部检查）；§14.2 事件测试用 debug 计数器区分 layer-1 过滤与 layer-2 快照跳过，并保留失败运行的调试目录；§14.4 `soak_event.py` 的 CPU 门禁改为按 cycle 计；构建侧 `make soak` 自动生成 CA 快照并拒绝非默认 `SOAK_BINARY`（避免静态产物在 preload 模式下真连外网）。无配置变更 |
+| 1.3.2 | 审查回写（2026-11-29）：§05.3 事件循环改为 signalfd → timerfd → netlink 的处理顺序，且任何分支都不得 `continue` 跳过后续分支（SIGHUP、timerfd 重臂、cycle skip），持续的事件风暴与 SIGHUP 洪泛不再能饿死 debounce 硬上限与 retry/兜底 timer；§05.2 netlink 遍历对未对齐末条消息显式停止（无符号剩余长度下 `NLMSG_NEXT` 会回绕越界）；§03 lock 文件拒绝符号链接（`O_NOFOLLOW`）；§05.5/§08.3 `Retry-After` 的 HTTP-date 校验时区与时分秒；§14.1/§14.2 新增真实 netlink 事件驱动测试（`tests/event_harness.py`）、lock 符号链接用例与 HTTP-date 无效值用例；§14.4 新增 `make soak-accept`（`scripts/soak_event.py`：6 次加删地址恰好 6 次写入、memo 两种配置各跑一遍）；§14.5 记录 musl 分配器的工具链敏感性与 rc4 现网 24 h 数据，新增 `make soak-musl` 并在 CI 与发布流程中对 musl 产物执行；§16 登记 TLS 套件与分配器两项评估。无配置变更 |
 | 1.3.1 | netlink 过滤勘误（§05.2 / §05.3 / §06.3 / §14.1 / §14.5）：解码 `AF_INET6` 地址时按 `IFA_CACHEINFO.ifa_prefered == 0` 归一化 `IFA_F_DEPRECATED`。内核在每次 RA 生命周期更新时先清除再重置 DEPRECATED 并各发一条 `RTM_NEWADDR`，第一条消息与 dump 指纹不等，导致 RA 过滤在每个 RA 上漏判并触发 debounce（现网每个 RA 多耗约 0.8 ms）。新增三消息回放单测；§14.5 补充现网校准值、cgroup `MemoryPeak` 在 systemd ≥ 254 上的口径说明与 RA 速率相关的 CPU 预算。无配置变更 |
 | 1.3-M4 | 栈常驻与 HTTP 原地解析瘦身（§08.1 / §08.3）：`struct app`、`struct mn_tls`（退出前 `mn_secure_zero`）、netlink 32 KiB 缓冲、`struct mn_addr_set` 移出栈/长生命周期，改用按需 `calloc`/`free` 与 `realpath(..., NULL)`，收缩 `tls_http`/`prov_cloudflare`/`provider` 栈缓冲并拆分 `tls_build_wire`；新增 `mn_http_parse_in_place()` 消除 HTTP 响应双拷贝与冗余 `raw` 保留 |
 | 1.3-M3 | 文件 I/O 峰值消灭与 glibc 堆治理（§03/§09.1/§09.2）：抽取 `mn_checked_open()`，CA 改为 4 KiB 流式分块解析与 `dn` 缓冲复用（消灭 2 MiB 分配）；token 改用 576 B 栈缓冲读首行（消灭 256 KiB 零填充）；配置改为单次按 `st_size` 精确读取；glibc 路径增加 `mallopt(M_MMAP_THRESHOLD, 16 KiB)` 与 `malloc_trim(0)` |
