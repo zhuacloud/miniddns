@@ -662,3 +662,80 @@ int mn_detect_ipv6(const struct mn_cfg *cfg,
 {
     return det_v6_impl(cfg, addrs, res, 0, err, errlen);
 }
+
+/* v1.3.4 (§06.3): IPv6 warm-up. One request per address change, bound to the new
+   source address. A stateful upstream (CPE IPv6 firewall / ND proxy / NAT66) only
+   forwards inbound traffic to an address it has already seen outbound traffic from,
+   so this single packet is what makes the address reachable from outside. The
+   binding is learned state on the gateway: it survives until the gateway reboots,
+   which is why the first cycle after start warms up as well. */
+int mn_ipv6_warmup(const struct mn_cfg *cfg, struct mn_ca *ca, const char *ip,
+                   char *seen, size_t seencap, char *err, size_t errlen)
+{
+    const char *cur = cfg->detect.ipv6_echo_url;
+    char url[1024];
+    char host[MN_FQDN_MAX];
+    char path[MN_PATH_MAX];
+    char parse_err[256];
+    char req_err[256];
+    struct mn_http_result resp;
+    int attempted = 0;
+
+    if (seen != NULL && seencap > 0)
+        seen[0] = '\0';
+    if (err != NULL && errlen > 0)
+        err[0] = '\0';
+
+    while (attempted < MN_MAX_ECHO_URLS &&
+           next_list_token(&cur, url, sizeof(url))) {
+        int port = 443;
+        int errcode = 0;
+        int rc;
+
+        if (url[0] == '\0')
+            continue;
+        attempted++;
+        parse_err[0] = '\0';
+        path[0] = '\0';
+        if (mn_parse_https_url(url, host, sizeof(host), &port, path,
+                               sizeof(path), parse_err,
+                               sizeof(parse_err)) != 0)
+            continue;
+
+        memset(&resp, 0, sizeof(resp));
+        req_err[0] = '\0';
+        rc = mn_http_request(cfg, ca,
+            &(struct mn_http_req){
+                .method = "GET",
+                .host = host,
+                .path = path,
+                .port = port,
+                .want_json = 0,
+                .allow_redirect = 1,
+                .extra_headers = NULL,
+                .bind_src = ip
+            }, &resp, &errcode, req_err, sizeof(req_err));
+        if (rc < 0 || errcode < 0) {
+            if (err != NULL && errlen > 0 && req_err[0] != '\0')
+                det_copy_str(err, errlen, req_err);
+            mn_http_result_free(&resp);
+            continue;
+        }
+        if (resp.status < 200 || resp.status >= 300) {
+            mn_http_result_free(&resp);
+            continue;
+        }
+        if (resp.body != NULL && seen != NULL && seencap > 0) {
+            char *body = mn_trim(resp.body);
+            char tmp[MN_IP_STRLEN];
+
+            if (mn_ip_normalize(AF_INET6, body, tmp) == 0)
+                det_copy_str(seen, seencap, tmp);
+        }
+        mn_http_result_free(&resp);
+        return 0;
+    }
+    if (err != NULL && errlen > 0 && err[0] == '\0')
+        det_copy_str(err, errlen, "no usable warm-up endpoint");
+    return -1;
+}

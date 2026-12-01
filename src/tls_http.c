@@ -4,6 +4,7 @@
 #include "sched.h"
 #include "util.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1597,7 +1598,7 @@ static int tls_low_write(void *ctx, const unsigned char *src, size_t len)
 
 static int tls_connect(const struct mn_cfg *cfg, const char *host, int port,
                        int64_t deadline, int *fd_out, int64_t *deadline_out,
-                       char *err, size_t errlen,
+                       const char *bind_src, char *err, size_t errlen,
                        char *reason, size_t reasoncap)
 {
     struct addrinfo hints, *res, *ai;
@@ -1654,6 +1655,30 @@ static int tls_connect(const struct mn_cfg *cfg, const char *host, int port,
             continue;
         }
         (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        if (bind_src != NULL && bind_src[0] != '\0') {
+            struct sockaddr_in6 src6;
+            struct in6_addr a6;
+
+            /* v1.3.4 (§06.3): pin the source address so the upstream gateway sees
+               traffic from it. A failure here is a configuration error, not a
+               transport error, so it is reported as E_CFG. */
+            if (ai->ai_family != AF_INET6 ||
+                inet_pton(AF_INET6, bind_src, &a6) != 1) {
+                close(fd);
+                tls_copy_literal(detail, sizeof detail, "bind_src family mismatch");
+                last_rc = E_CFG;
+                continue;
+            }
+            memset(&src6, 0, sizeof src6);
+            src6.sin6_family = AF_INET6;
+            src6.sin6_addr = a6;
+            if (bind(fd, (struct sockaddr *)&src6, sizeof src6) != 0) {
+                close(fd);
+                tls_copy_literal(detail, sizeof detail, strerror(errno));
+                last_rc = E_CFG;
+                continue;
+            }
+        }
         fl = fcntl(fd, F_GETFL, 0);
         if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
             close(fd);
@@ -1735,9 +1760,14 @@ static int tls_connect(const struct mn_cfg *cfg, const char *host, int port,
         return MN_OK;
     }
     freeaddrinfo(res);
-    why = last_rc == E_TIMEOUT ? "timeout" : "connect";
+    if (last_rc == E_TIMEOUT)
+        why = "timeout";
+    else if (last_rc == E_CFG)
+        why = "bind_src";
+    else
+        why = "connect";
     tls_copy_literal(reason, reasoncap, why);
-    rc = last_rc == E_TIMEOUT ? E_TIMEOUT : E_CONNECT;
+    rc = last_rc;
     tls_set_err(err, errlen, "connect host=%s: %s reason=%s",
                 host, detail, why);
     return rc;
@@ -1935,6 +1965,7 @@ struct tls_req_args {
     const char *path;
     const char *body;
     const char *extra;
+    const char *bind_src;
     int port;
     int want_json;
 };
@@ -2197,7 +2228,7 @@ static int tls_one_request(const struct tls_req_args *args,
 
     creason[0] = '\0';
     rc = tls_connect(args->cfg, args->host, args->port, args->deadline,
-                     &fd, &connect_deadline, err, errlen,
+                     &fd, &connect_deadline, args->bind_src, err, errlen,
                      creason, sizeof creason);
     if (rc != 0) {
         tls_copy_literal(reason, reasoncap, creason);
@@ -2476,6 +2507,7 @@ int mn_http_request(const struct mn_cfg *cfg, struct mn_ca *ca,
         args.path = cur_path;
         args.body = req->body != NULL ? req->body : "";
         args.extra = req->extra_headers;
+        args.bind_src = req->bind_src;
         args.port = cur_port;
         args.want_json = req->want_json;
 
@@ -2647,7 +2679,7 @@ int mn_tls_handshake(const struct mn_cfg *cfg, struct mn_ca *ca,
     creason[0] = '\0';
     fd = -1;
     rc = tls_connect(cfg, host, port, deadline, &fd, &connect_deadline,
-                     err, errlen, creason, sizeof creason);
+                     NULL, err, errlen, creason, sizeof creason);
     if (rc != 0) {
         tls_copy_literal(reason, sizeof reason, creason);
         status = -1;

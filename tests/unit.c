@@ -149,6 +149,46 @@ static void test_cfg(void)
     CHECK(mn_cfg_load("tmp/empty_echo.conf", 1, 1, &c, err, sizeof(err)) != 0,
           "empty ipv4_echo_url must be rejected in external mode: %s", err);
 
+    /* v1.3.4 (§06.3): IPv6 warm-up keys */
+    write_file("tmp/warmup_ok.conf",
+               "[detect]\nipv6_mode = iface\nipv6_warmup = echo\n"
+               "ipv6_echo_url = https://v6.ident.me\n");
+    CHECK(mn_cfg_load("tmp/warmup_ok.conf", 1, 1, &c, err, sizeof(err)) == 0,
+          "ipv6_warmup=echo config loads: %s", err);
+    CHECK(c.detect.ipv6_warmup == MN_WARMUP_ECHO, "ipv6_warmup parsed");
+    CHECK(strstr(c.detect.ipv6_echo_url, "v6.ident.me") != NULL,
+          "ipv6_echo_url parsed: %s", c.detect.ipv6_echo_url);
+
+    write_file("tmp/warmup_default.conf", "[detect]\nipv6_mode = iface\n");
+    CHECK(mn_cfg_load("tmp/warmup_default.conf", 1, 1, &c, err, sizeof(err)) == 0,
+          "warm-up default config loads: %s", err);
+    CHECK(c.detect.ipv6_warmup == MN_WARMUP_OFF, "ipv6_warmup must default to off");
+    CHECK(strcmp(c.detect.ipv6_echo_url,
+                 "https://v6.ident.me,https://ipv6.icanhazip.com") == 0,
+          "ipv6_echo_url default: %s", c.detect.ipv6_echo_url);
+
+    write_file("tmp/warmup_bad.conf", "[detect]\nipv6_warmup = on\n");
+    CHECK(mn_cfg_load("tmp/warmup_bad.conf", 1, 1, &c, err, sizeof(err)) != 0,
+          "ipv6_warmup=on must be rejected");
+    CHECK(strstr(err, "ipv6_warmup") != NULL, "warm-up enum message: %s", err);
+
+    write_file("tmp/warmup_offmode.conf",
+               "[detect]\nipv6_mode = off\nipv6_warmup = echo\n");
+    CHECK(mn_cfg_load("tmp/warmup_offmode.conf", 1, 1, &c, err, sizeof(err)) != 0,
+          "ipv6_warmup=echo with ipv6_mode=off must be rejected");
+    CHECK(strstr(err, "requires ipv6_mode=iface") != NULL,
+          "warm-up mode message: %s", err);
+
+    write_file("tmp/warmup_empty.conf",
+               "[detect]\nipv6_warmup = echo\nipv6_echo_url =\n");
+    CHECK(mn_cfg_load("tmp/warmup_empty.conf", 1, 1, &c, err, sizeof(err)) != 0,
+          "empty ipv6_echo_url with warmup=echo must be rejected");
+
+    write_file("tmp/warmup_http.conf",
+               "[detect]\nipv6_warmup = echo\nipv6_echo_url = http://v6.ident.me\n");
+    CHECK(mn_cfg_load("tmp/warmup_http.conf", 1, 1, &c, err, sizeof(err)) != 0,
+          "non-https ipv6_echo_url must be rejected");
+
     setenv("LOGS_DIRECTORY", "/tmp/miniddns-logs-test", 1);
     write_file("tmp/logs_dir.conf",
                "[core]\nlog_target = file\nlog_file = $LOGS_DIRECTORY/miniddns.log\n");
@@ -929,6 +969,24 @@ static void test_detect(void)
 {
     uint8_t b[16];
     char o1[MN_IP_STRLEN], o2[MN_IP_STRLEN];
+    {
+        /* v1.3.4 (§06.3): warm-up contract. An empty endpoint list must fail
+           without touching the network and must not report a seen address. */
+        struct mn_cfg wc;
+        char werr[256], wseen[MN_IP_STRLEN];
+
+        mn_cfg_defaults(&wc, NULL);
+        wc.detect.ipv6_warmup = MN_WARMUP_ECHO;
+        wc.detect.ipv6_echo_url[0] = '\0';
+        werr[0] = '\0';
+        wseen[0] = '\0';
+        CHECK(mn_ipv6_warmup(&wc, NULL, "2001:db8::1", wseen, sizeof(wseen),
+                             werr, sizeof(werr)) != 0,
+              "warm-up without endpoints must fail");
+        CHECK(strstr(werr, "no usable warm-up endpoint") != NULL,
+              "warm-up error message: %s", werr);
+        CHECK(wseen[0] == '\0', "warm-up must not report a seen address");
+    }
     static const char *blocked[] = {
         "10.0.0.1","172.16.0.1","192.168.1.1","100.64.0.1","127.0.0.1",
         "169.254.1.1","0.1.2.3","192.0.0.1","192.0.2.1","198.18.0.1",

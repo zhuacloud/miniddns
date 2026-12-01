@@ -14,6 +14,10 @@ struct mn_http_req {
     int         port;           /* 443 */
     int         want_json;      /* validate Content-Type contains "json" */
     int         allow_redirect; /* echo endpoints only, §06.2 */
+    /* v1.3.4 (§06.3): pin the source address of the connection. Used by the IPv6
+       warm-up so the upstream gateway sees traffic from the new address. NULL =
+       let the kernel choose (the default for every other request). */
+    const char *bind_src;
 };
 
 struct mn_http_result {

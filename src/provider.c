@@ -763,6 +763,7 @@ int mn_cycle(struct mn_cycle_ctx *ctx, const char *reason,
     }
     {
         int have_v4_det = 0, have_v6_det = 0;
+        int warmed = 0;
         int drc4 = E_NO_IP, drc6 = E_NO_IP;
         struct mn_detect_result det4, det6;
         char err4[MN_PROV_LOCAL_ERR], err6[MN_PROV_LOCAL_ERR];
@@ -860,6 +861,35 @@ int mn_cycle(struct mn_cycle_ctx *ctx, const char *reason,
             ++fail;
             prov_cycle_failure(ctx, drc, drc);
             continue;
+        }
+        /* v1.3.4 (§06.3): before the record is written, make the new IPv6 address
+           reachable from outside by sending one request bound to it. The gateway
+           only learns the binding from outbound traffic, so this has to happen
+           before DNS points at the address. Best effort: a failing echo endpoint
+           must not stop the update. */
+        if (rec->family == AF_INET6 && !warmed && !ctx->dry_run &&
+            ctx->cfg->detect.ipv6_warmup == MN_WARMUP_ECHO &&
+            strcmp(ctx->last_warmed_ipv6, det.ip) != 0) {
+            char werr[MN_PROV_LOCAL_ERR];
+            char seen[MN_IP_STRLEN];
+
+            warmed = 1;
+            werr[0] = '\0';
+            seen[0] = '\0';
+            if (mn_ipv6_warmup(ctx->cfg, ctx->ca, det.ip, seen, sizeof(seen),
+                               werr, sizeof(werr)) == 0) {
+                (void)mn_strlcpy(ctx->last_warmed_ipv6,
+                                 sizeof(ctx->last_warmed_ipv6), det.ip);
+                if (seen[0] != '\0' && strcmp(seen, det.ip) != 0)
+                    mn_log(MN_LOG_WARN,
+                           "warmup_source_mismatch ip=%s seen=%s", det.ip, seen);
+                else
+                    mn_log(MN_LOG_INFO, "warmup ip=%s seen=%s",
+                           det.ip, seen[0] != '\0' ? seen : det.ip);
+            } else {
+                mn_log(MN_LOG_WARN, "warmup_failed ip=%s detail=\"%s\"",
+                       det.ip, werr);
+            }
         }
         if (ctx->memos != NULL &&
             mn_memo_hit(&ctx->memos[i], det.ip, mn_now_ms(),

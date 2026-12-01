@@ -26,7 +26,7 @@ enum {
 };
 enum {
     D_IPV4_MODE, D_IPV6_MODE, D_IFACE_INCLUDE, D_IFACE_EXCLUDE, D_ECHO_URL,
-    D_ALLOW_PRIVATE, D_ALLOW_TEMP, D_MAX
+    D_ALLOW_PRIVATE, D_ALLOW_TEMP, D_IPV6_WARMUP, D_IPV6_ECHO_URL, D_MAX
 };
 enum { P_ID, P_KIND, P_ZONE, P_TOKEN_FILE, P_TOKEN, P_MAX };
 enum { R_PROVIDER, R_NAME, R_TYPE, R_TTL, R_PROXIED, R_CREATE, R_ENABLED, R_MAX };
@@ -38,7 +38,7 @@ static const char *core_keys[K_CORE_MAX] = {
 };
 static const char *detect_keys[D_MAX] = {
     "ipv4_mode", "ipv6_mode", "iface_include", "iface_exclude", "ipv4_echo_url",
-    "allow_private_ipv4", "allow_temporary_ipv6"
+    "allow_private_ipv4", "allow_temporary_ipv6", "ipv6_warmup", "ipv6_echo_url"
 };
 static const char *prov_keys[P_MAX] = {
     "id", "kind", "zone_id", "token_file", "token"
@@ -49,6 +49,7 @@ static const char *rec_keys[R_MAX] = {
 
 static const char *ip4_mode_names[] = { "off", "iface", "external", "auto" };
 static const char *ip6_mode_names[] = { "off", "iface" };
+static const char *ip6_warmup_names[] = { "off", "echo" };
 
 const char *mn_log_level_name(int level)
 {
@@ -78,6 +79,10 @@ const char *mn_ip6_mode_name(int m)
 {
     return (m >= 0 && m <= MN_IP6_IFACE) ? ip6_mode_names[m] : "?";
 }
+const char *mn_ip6_warmup_name(int m)
+{
+    return (m >= 0 && m <= MN_WARMUP_ECHO) ? ip6_warmup_names[m] : "?";
+}
 
 void mn_cfg_defaults(struct mn_cfg *cfg, const char *root)
 {
@@ -102,6 +107,9 @@ void mn_cfg_defaults(struct mn_cfg *cfg, const char *root)
              "lo,docker0,veth*,br-*,virbr*,tun*,tap*,wg*");
     snprintf(cfg->detect.ipv4_echo_url, sizeof(cfg->detect.ipv4_echo_url),
              "https://api.ipify.org,https://ipv4.icanhazip.com,https://ipv4.ident.me");
+    cfg->detect.ipv6_warmup = MN_WARMUP_OFF;
+    snprintf(cfg->detect.ipv6_echo_url, sizeof(cfg->detect.ipv6_echo_url),
+             "https://v6.ident.me,https://ipv6.icanhazip.com");
     if (root && root[0]) {
         snprintf(cfg->root, sizeof(cfg->root), "%s", root);
         cfg->has_root = 1;
@@ -274,6 +282,10 @@ static int parse_detect(struct parser *ps, int id, const char *v, int line)
     case D_ALLOW_TEMP:
         if (parse_bool(v, &iv)) { perr(ps, line, "allow_temporary_ipv6 bool"); return -1; }
         c->detect.allow_temporary_ipv6 = iv; return 0;
+    case D_IPV6_WARMUP:
+        if (parse_enum(v, ip6_warmup_names, 2, &iv)) { perr(ps, line, "ipv6_warmup enum=off|echo"); return -1; }
+        c->detect.ipv6_warmup = iv; return 0;
+    case D_IPV6_ECHO_URL:  return set_str(c->detect.ipv6_echo_url, sizeof(c->detect.ipv6_echo_url), v, ps, line, "ipv6_echo_url");
     }
     return -1;
 }
@@ -532,6 +544,41 @@ static int validate(struct parser *ps, int diagnostic)
             return -1;
         }
     }
+    /* v1.3.4 ipv6 warm-up endpoints: https only, default port 443, bounded count */
+    {
+        char urls[1024], host[128], path[512], *p;
+        int port, count = 0;
+        snprintf(urls, sizeof(urls), "%s", c->detect.ipv6_echo_url);
+        p = urls;
+        while (*p) {
+            char *comma = strchr(p, ',');
+            if (comma) *comma = '\0';
+            if (mn_parse_https_url(mn_trim(p), host, sizeof(host), &port, path, sizeof(path),
+                                   eb, sizeof(eb)) != 0 || port != 443) {
+                snprintf(ps->err, sizeof(ps->err), "ipv6_echo_url invalid url=%.200s (%.200s)", p, eb);
+                return -1;
+            }
+            count++;
+            if (count > MN_MAX_ECHO_URLS) {
+                snprintf(ps->err, sizeof(ps->err), "ipv6_echo_url too many endpoints");
+                return -1;
+            }
+            if (!comma) break;
+            p = comma + 1;
+        }
+        if (c->detect.ipv6_warmup == MN_WARMUP_ECHO) {
+            if (c->detect.ipv6_mode != MN_IP6_IFACE) {
+                snprintf(ps->err, sizeof(ps->err),
+                         "ipv6_warmup=echo requires ipv6_mode=iface");
+                return -1;
+            }
+            if (count == 0) {
+                snprintf(ps->err, sizeof(ps->err),
+                         "ipv6_echo_url must not be empty when ipv6_warmup=echo");
+                return -1;
+            }
+        }
+    }
     for (i = 0; i < c->n_providers; i++) {
         struct mn_provider_cfg *p = &c->providers[i];
         size_t k;
@@ -711,6 +758,8 @@ void mn_cfg_print(const struct mn_cfg *cfg)
     printf("  ipv4_echo_url=%s\n", cfg->detect.ipv4_echo_url);
     printf("  allow_private_ipv4=%d allow_temporary_ipv6=%d\n",
            cfg->detect.allow_private_ipv4, cfg->detect.allow_temporary_ipv6);
+    printf("  ipv6_warmup=%s ipv6_echo_url=%s\n",
+           mn_ip6_warmup_name(cfg->detect.ipv6_warmup), cfg->detect.ipv6_echo_url);
     for (i = 0; i < cfg->n_providers; i++) {
         const struct mn_provider_cfg *p = &cfg->providers[i];
         printf("[provider] #%zu line=%d\n", i + 1, p->line);

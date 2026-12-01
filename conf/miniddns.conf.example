@@ -13,6 +13,11 @@ log_level         = info
 ipv4_mode      = auto
 ipv6_mode      = iface
 iface_exclude  = lo,docker0,veth*,br-*,virbr*,wg*
+# IPv6 出站热身（design.md §06.3.1）：地址变更后、写 DNS 之前用新地址做一次出站，
+# 让「只放行见过出站流量的地址」的 CPE IPv6 防火墙 / ND proxy / NAT66 学到绑定。
+# 默认 off；echo 要求 ipv6_mode = iface 且端点非空（仅 https，≤ 8 个）。
+# ipv6_warmup   = echo
+# ipv6_echo_url = https://v6.ident.me,https://ipv6.icanhazip.com
 
 [provider]
 id         = cf-main

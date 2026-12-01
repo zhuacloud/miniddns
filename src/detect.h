@@ -54,4 +54,13 @@ int mn_detect_ipv4(const struct mn_cfg *cfg, const struct mn_addr_set *addrs,
 int mn_detect_ipv6(const struct mn_cfg *cfg, const struct mn_addr_set *addrs,
                    struct mn_detect_result *res, char *err, size_t errlen);
 
+/* v1.3.4 (§06.3): IPv6 warm-up. Issue one request bound to `ip` so a stateful
+   upstream (CPE IPv6 firewall / ND proxy / NAT66) learns the binding and starts
+   forwarding inbound traffic to it. Best effort: returns 0 when an endpoint
+   answered 2xx, -1 otherwise (err describes the last failure). `seen` receives the
+   address the endpoint reports (differs from `ip` behind NAT66/NPTv6); it is empty
+   when the body could not be parsed. */
+int mn_ipv6_warmup(const struct mn_cfg *cfg, struct mn_ca *ca, const char *ip,
+                   char *seen, size_t seencap, char *err, size_t errlen);
+
 #endif /* MN_DETECT_H */

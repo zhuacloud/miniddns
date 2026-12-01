@@ -8,8 +8,9 @@
 
 ## [Unreleased]
 
-_No unreleased changes: the changes that were listed here are part of
-0.0.1-rc5 and are kept in the curated section next to it._
+### Added
+
+- detect: `[detect].ipv6_warmup = off|echo` and `[detect].ipv6_echo_url` (spec v1.3.4, §06.3.1). Some upstream gateways (CPE IPv6 firewall, ND proxy, NAT66) only forward inbound traffic to an address they have already seen outbound traffic from. An address the kernel never selects as a source — a SLAAC address on an interface whose DHCPv6 `/128` wins source selection — is therefore unreachable from outside while routing outbound perfectly, and the gateway returns no ICMPv6 error, so it reads like a routing fault. With `echo`, the first cycle that publishes a changed IPv6 address issues one `GET` to `ipv6_echo_url` with the socket bound to that address, **before** the DNS write, so the binding exists by the time the record changes. Best effort: a failing endpoint logs `warmup_failed` and the update still proceeds; a body that differs from the candidate logs `warmup_source_mismatch` (NAT66/NPTv6). Default `off`, so existing deployments are unchanged. Measured on a Raspberry Pi 5 behind such a CPE: the SLAAC address went from 0/3 to 3/3 on inbound TCP after one warm-up.
 
 
 <!-- generated-release-sections -->

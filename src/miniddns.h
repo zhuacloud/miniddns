@@ -78,6 +78,11 @@ enum mn_ip4_mode {
     MN_IP4_OFF = 0, MN_IP4_IFACE = 1, MN_IP4_EXTERNAL = 2, MN_IP4_AUTO = 3
 };
 enum mn_ip6_mode { MN_IP6_OFF = 0, MN_IP6_IFACE = 1 };
+/* v1.3.4: outbound warm-up after an IPv6 address change (§06.3). A stateful
+   upstream (CPE IPv6 firewall / ND proxy / NAT66) only forwards inbound traffic to
+   an address it has seen outbound traffic from, so one request per change is enough
+   to make the new address reachable. */
+enum mn_ip6_warmup { MN_WARMUP_OFF = 0, MN_WARMUP_ECHO = 1 };
 
 /* file classes for checked reads (§03) */
 enum mn_file_class {
@@ -112,6 +117,8 @@ struct mn_detect_cfg {
     char ipv4_echo_url[1024];
     int  allow_private_ipv4;
     int  allow_temporary_ipv6;
+    int  ipv6_warmup;               /* enum mn_ip6_warmup */
+    char ipv6_echo_url[1024];
 };
 
 struct mn_provider_cfg {

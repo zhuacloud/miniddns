@@ -27,6 +27,7 @@ const char *mn_log_level_name(int level);
 int         mn_log_level_parse(const char *s, int *out);
 const char *mn_ip4_mode_name(int mode);
 const char *mn_ip6_mode_name(int mode);
+const char *mn_ip6_warmup_name(int mode);
 void        mn_cfg_wipe_secrets(struct mn_cfg *cfg);
 
 #endif /* MN_CFG_H */

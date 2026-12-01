@@ -323,6 +323,8 @@ INI 子集：`[section]` + `key = value`。`[record]` 与 `[provider]` 可重复
 | `ipv4_echo_url` | 见下 | 逗号分隔的探测端点，按序尝试。**其中出现过的 host 集合即重定向白名单**（§06.2） |
 | `allow_private_ipv4` | `false` | 为 true 时允把私网地址当作待发布 IP（**仅测试用**，Cloudflare 会拒绝） |
 | `allow_temporary_ipv6` | `false` | 是否允许发布隐私扩展临时地址（不建议） |
+| `ipv6_warmup` | `off` | `off \| echo`：地址变更后、**写 DNS 之前**用新地址做一次出站，让有状态上游学到绑定（§06.3.1） |
+| `ipv6_echo_url` | `https://v6.ident.me,https://ipv6.icanhazip.com` | `ipv6_warmup=echo` 使用的探测端点，逗号分隔、≤ 8 个、仅 https、端口 443；**host 集合即重定向白名单**（规则同 `ipv4_echo_url`，§06.2） |
 
 ```
 ipv4_echo_url = https://api.ipify.org,https://ipv4.icanhazip.com,https://ipv4.ident.me
@@ -507,6 +509,8 @@ cycle(reason):
           log_info("record name=%s type=%s action=skip reason=no-ip", ...)
           ok++                       # 无 IP 不是错误，不计入 fail
           continue
+      if (rec.family == AF_INET6 && warmup_due(want)):   # §06.3.1，best-effort
+          warmup(want)               # 绑定源地址的一次出站；失败仅 warn，不阻断写入
       if (memo_hit(rec, want)):      # 见 §05.4.1
           log_info("record ... action=unchanged reason=write_memo ip=%s", want)
           ok++; continue
@@ -647,6 +651,31 @@ OpenWrt 等无 RTC 设备开机时 `time()` 可能返回 1970。TLS 会以“证
 > 2. **必须检查接口 `IFF_UP`**。内核在 `ip link set eth0 down` 后**不会**删除地址，`RTM_GETADDR` 仍会返回它们，且 `IFA_FLAGS` 里没有"接口 down"这个位；不查 `IFF_UP` 就会把 down 掉接口的旧 IP 当候选（与 §14.3 期望的"记 `no-ip` 并跳过"正好相反）。
 
 `IFA_CACHEINFO` 缺失时（老内核/某些接口）按 "valid 视为无穷" 处理，不要直接丢弃候选。
+
+### 06.3.1 IPv6 出站热身（`ipv6_warmup`，v1.3.4）
+
+**问题**：部分上游（家用 CPE 的 IPv6 防火墙、ND proxy、NAT66）对入站流量做**按绑定放行**：只有它见过出站流量的地址才转发入站包。地址由 SLAAC 生成且内核默认源地址选中的是另一个地址（例如 DHCPv6 的 `/128`）时，该地址从不产生出站流量，于是永远收不到入站包——表现为“地址存在、出站正常、外部不可达”，且 CPE 不回 `ICMPv6 unreachable`，排障时极易误判为路由问题。
+
+**做法**：`ipv6_warmup=echo` 时，在**首次为某个 IPv6 地址写 DNS 之前**，对 `ipv6_echo_url` 中第一个可达端点发一次 `GET`，并把 socket **`bind()` 到该地址**再 `connect()`。上游看到这次出站流量即学到绑定，之后入站可达。
+
+规则：
+
+- **触发条件**：`ipv6_warmup=echo`、`ipv6_mode=iface`、本周期检测到 IPv6 地址、且该地址 ≠ `last_warmed_ipv6`（进程内状态）。每周期最多一次。
+- **顺序**：必须在 `provider_discover`/`provider_update` 之前，否则存在 DNS 已指向但地址尚不可达的窗口。
+- **重启即热身**：`last_warmed_ipv6` 为空，所以启动后首个 cycle 会热身一次——这覆盖了“网关重启清空学习到的绑定”的情况。
+- **失败是 best-effort**：所有端点都失败只记 `warn warmup_failed`，**不阻断** DNS 写入（避免探测服务抖动阻断 DDNS）。
+- **回显校验**：2xx 且响应体能解析为 IPv6 时，与候选地址比较；不一致记 `warn warmup_source_mismatch ip=… seen=…`，说明上游存在 NAT66/NPTv6，仍算热身成功（出站流量已产生）。
+- **不是写**：热身只发 `GET`，不改变 §05.4 的零写入不变量，也不参与 `write_memo_ms`。
+- **不能替代选择**：热身不能让“选错地址”变正确；它只解决“选对了地址但上游还没放行”。多地址时仍按 §06.4 排序，用 `iface_include/exclude` 收敛。
+- `--dry-run` 不热身（dry-run 不产生任何请求）。
+
+日志：
+
+```
+<6>miniddns: warmup ip=240e:b8e:3526:1300:55c5:c5f9:8d3d:df6f seen=240e:b8e:3526:1300:55c5:c5f9:8d3d:df6f level=info
+<4>miniddns: warmup_source_mismatch ip=240e:…:df6f seen=2607:8700:360:4f5d::2 level=warn
+<4>miniddns: warmup_failed ip=240e:…:df6f detail="connect host=v6.ident.me: …" level=warn
+```
 
 ### 06.4 确定性排序（防抖动）
 
@@ -1571,6 +1600,7 @@ This bundle is a FALLBACK. Prefer the system store when available.
 | `debounce` | 单次事件 → 1.5 s 后执行；连续事件 → 滑窗重置；**持续事件 → 硬上限 15 s 后强制执行**；timer 到期遇上 `pending=1` → 立即执行并清 pending |
 | `log_fold` | 同类 info 连续 10 次 → 1 行 `repeat=10`；残余在 cycle 结束时冲刷；`action=update` 永不折叠；`<PRI>` 与 `level=` 一致 |
 | `memo` | `write_memo_ms` 内相同 IP 命中 → 跳过 discover；窗口过后照常 discover；进程重启后为空 |
+| `ipv6_warmup` | （v1.3.4）`ipv6_warmup` 只接受 `off\|echo`，默认 `off`；`echo` + `ipv6_mode=off` 必须报错；`echo` 时空 `ipv6_echo_url` 报错；非 https 端点报错；端点列表为空时 `mn_ipv6_warmup()` 返回失败且不报告 `seen`（不触网）。`bind_src` 必须透传到 `connect()` 之前的 `bind()` |
 
 ### 14.2 集成测试（需网络或本地 mock）
 
@@ -1650,6 +1680,8 @@ systemctl show -p CPUUsageNSec -p MemoryPeak miniddns
 
 > **工具链敏感性（v1.3.2，2026-11-29 实测）**：musl 静态版的堆行为由工具链决定——Zig 0.13.0 仍使用 musl mallocng，Zig ≥ 0.17 换成 Zig 自带的 malloc。同一份源码：Zig 0.13.0 构建以 1 s 周期运行 120 个 cycle，`RssAnon` 96 KiB（5–90 s）→ 140 KiB（120 s），`VmHWM` 448–492 KiB，与 120 s 门禁的 168 KiB、现网 rc4（`0.0.1-rc4`，同一工具链）的 27.7 h 观测一致——`CPUUsageNSec` 0.68 s、`VmRSS` 512 KiB、`RssAnon` 160 KiB、`VmHWM` 512 KiB、`MemoryCurrent` 476 KiB、`NRestarts=0`；Zig 0.17.1 构建则每个 cycle 线性增长约 13 KiB（iface 模式）或 30 KiB（external 模式，两次请求），120 s 内 `RssAnon` 达 1.7–3.8 MiB 并触发全部内存门禁。valgrind（glibc 动态版，25 个 cycle）显示应用自身 442 次分配全部释放，问题不在业务代码。因此：musl 门禁必须在 `make dist` 的产物上执行（CI 与发布流程的 `make soak-musl`，并校验产物报告 `libc=musl`），**升级 `ZIG_VERSION` 之前必须重跑 ≥ 1 h 的 `make soak-musl`**；仅看 glibc 动态版的 `make soak` 不能发现这类回归。
 
+> **`ipv6_warmup` 的资源成本（v1.3.4）**：每次 IPv6 地址变更（含守护进程启动后的首个 cycle）多一次 TLS 握手 + `GET`，实测约 10–20 ms 单周期 CPU、瞬时约 30 KiB 堆；地址不变时零开销。它与 `write_memo_ms` 无关，不计入“稳态写入 0 次/24 h”门禁（那是 DNS 写请求，热身是 `GET`）。按 §14.5 的 24 h 预算，即使每天变更 10 次也只增加约 0.2 s CPU。
+
 ### 14.6 代码质量门禁
 
 - [ ] `-Wall -Wextra` 零警告
@@ -1695,6 +1727,7 @@ systemctl show -p CPUUsageNSec -p MemoryPeak miniddns
 | BearSSL 上游 2021 后基本冻结 | 中 | 代码稳定、无 malloc、攻击面小；已把 TLS 隔离在单一模块内，替换成本可控 |
 | 内置 CA 快照过期 | 中 | `notAfter` 90 天告警 + `--check-ca` + `ca/README` 记录快照日期与 sha256 |
 | 多网卡/多 IPv6 时选择不符合用户预期 | 中 | 确定性排序 + `iface_include/exclude` 手工收敛；`--print-ip` 可即时验证 |
+| 有状态 IPv6 防火墙/ND proxy 只放行“见过出站流量”的地址，SLAAC 地址出站正常但入站被静默丢弃 | 中 | `ipv6_warmup=echo`（§06.3.1）：写 DNS 前用该地址做一次出站以建立绑定；日志 `warmup` / `warmup_source_mismatch` / `warmup_failed` 可直接判读；不能替代 §06.4 的地址选择 |
 | 阻塞式 TLS 期间事件处理延迟 | 低 | 内核队列缓冲事件；`http_timeout_ms` 有界；`ENOBUFS` 触发全量 resync |
 | Cloudflare `GET /dns_records` 秒级缓存导致重复写 | 低 | §05.4.1 的 `write_memo_ms`（默认 60 s）抑制同一 IP 的重复 PATCH；不再推荐“预置 `record_id`”（已删除该配置项） |
 | 私有 IPv4 被 API 拒绝 | 中 | §06.2 在探测层拦截，绝不发出必然失败的请求 |
@@ -1845,6 +1878,7 @@ root 模式（默认）：
 
 | 版本 | 变更 |
 | --- | --- |
+| 1.3.4 | 新增 IPv6 出站热身（§04.4 / §05.4 / §06.3.1 / §14.1 / §14.5 / §14.6）：`[detect]` 新增 `ipv6_warmup = off\|echo`（默认 `off`）与 `ipv6_echo_url`；地址变更后、写 DNS 之前用新地址做一次绑定源地址的出站请求，使 CPE IPv6 防火墙 / ND proxy / NAT66 学到绑定并放行入站（现网实测：SLAAC 地址从外部 0/3 变为 3/3）。失败为 best-effort，仅记 `warmup_failed`；回显与候选不一致记 `warmup_source_mismatch`（NAT66/NPTv6）。默认关闭，现有部署行为不变；`ipv6_warmup=echo` 要求 `ipv6_mode=iface` 且端点非空 |
 | 1.3.3 | 审查回写（2026-11-29，第二轮）：§05.2 netlink fd 的 `POLLERR` 不再致命，而是照常排空并由 `recvmsg` 的 `ENOBUFS` 触发全量重同步（否则 §05.2 的溢出分支在产品中不可达，溢出会直接以 exit=1 结束）；§05.5 `Retry-After` 的 HTTP-date 要求整串合法（拒绝尾随时区偏移/垃圾与该月不存在的日期，闰年与 epoch 仍接受）；§14.1 单元用例的 CA fixture 改为自包含（不再依赖未纳入版本管理的 `ca/` 快照，干净检出也跑满全部检查）；§14.2 事件测试用 debug 计数器区分 layer-1 过滤与 layer-2 快照跳过，并保留失败运行的调试目录；§14.4 `soak_event.py` 的 CPU 门禁改为按 cycle 计；构建侧 `make soak` 自动生成 CA 快照并拒绝非默认 `SOAK_BINARY`（避免静态产物在 preload 模式下真连外网）。无配置变更 |
 | 1.3.2 | 审查回写（2026-11-29）：§05.3 事件循环改为 signalfd → timerfd → netlink 的处理顺序，且任何分支都不得 `continue` 跳过后续分支（SIGHUP、timerfd 重臂、cycle skip），持续的事件风暴与 SIGHUP 洪泛不再能饿死 debounce 硬上限与 retry/兜底 timer；§05.2 netlink 遍历对未对齐末条消息显式停止（无符号剩余长度下 `NLMSG_NEXT` 会回绕越界）；§03 lock 文件拒绝符号链接（`O_NOFOLLOW`）；§05.5/§08.3 `Retry-After` 的 HTTP-date 校验时区与时分秒；§14.1/§14.2 新增真实 netlink 事件驱动测试（`tests/event_harness.py`）、lock 符号链接用例与 HTTP-date 无效值用例；§14.4 新增 `make soak-accept`（`scripts/soak_event.py`：6 次加删地址恰好 6 次写入、memo 两种配置各跑一遍）；§14.5 记录 musl 分配器的工具链敏感性与 rc4 现网 24 h 数据，新增 `make soak-musl` 并在 CI 与发布流程中对 musl 产物执行；§16 登记 TLS 套件与分配器两项评估。无配置变更 |
 | 1.3.1 | netlink 过滤勘误（§05.2 / §05.3 / §06.3 / §14.1 / §14.5）：解码 `AF_INET6` 地址时按 `IFA_CACHEINFO.ifa_prefered == 0` 归一化 `IFA_F_DEPRECATED`。内核在每次 RA 生命周期更新时先清除再重置 DEPRECATED 并各发一条 `RTM_NEWADDR`，第一条消息与 dump 指纹不等，导致 RA 过滤在每个 RA 上漏判并触发 debounce（现网每个 RA 多耗约 0.8 ms）。新增三消息回放单测；§14.5 补充现网校准值、cgroup `MemoryPeak` 在 systemd ≥ 254 上的口径说明与 RA 速率相关的 CPU 预算。无配置变更 |

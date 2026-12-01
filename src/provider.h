@@ -35,6 +35,10 @@ struct mn_cycle_ctx {
     struct mn_memo     *memos;       /* one per record */
     int                 dry_run;
     int                 clock_guard; /* 1 = clock unsynced, no requests at all */
+    /* v1.3.4 §06.3: last IPv6 address the warm-up ran for. Empty = none yet, so the
+       first cycle after start warms up (covers a gateway reboot that cleared the
+       binding). */
+    char                last_warmed_ipv6[MN_IP_STRLEN];
     /* output of the last failed record; used by main for backoff (§05.5) */
     int                 last_errcode;
     int                 last_http_status;
