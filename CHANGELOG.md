@@ -15,6 +15,19 @@
 
 <!-- generated-release-sections -->
 
+## [0.0.1-rc6] - 2026-12-01
+
+**Full Changelog**: https://github.com/zhuacloud/miniddns/compare/0.0.1-rc5...0.0.1-rc6
+
+### Added
+
+- feat(detect): warm up the upstream binding after an IPv6 change (64b3bd1)
+
+### Documentation
+
+- docs: archive the 0.0.1-rc5 change detail out of [Unreleased] (9ae9801)
+
+
 ## [0.0.1-rc5] - 2026-12-01
 
 **Full Changelog**: https://github.com/zhuacloud/miniddns/compare/0.0.1-rc4...0.0.1-rc5

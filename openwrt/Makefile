@@ -4,7 +4,7 @@ PKG_NAME:=miniddns
 # Overridden by scripts/update_openwrt.py on release.  OpenWrt requires a
 # numeric version; local development uses 0.0.0 (the binary still reports
 # 0.0.0-dev unless VERSION is passed explicitly by Build/Compile).
-PKG_VERSION?=0.0.1-rc5
+PKG_VERSION?=0.0.1-rc6
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_LICENSE_FILES:=LICENSE
@@ -14,7 +14,7 @@ PKG_LICENSE_FILES:=LICENSE
 # so this recipe's PKG_HASH does not depend on itself.
 PKG_SOURCE:=miniddns-$(PKG_VERSION)-src.tar.gz
 PKG_SOURCE_URL:=https://github.com/zhuacloud/miniddns/releases/download/$(PKG_VERSION)
-PKG_HASH:=0293a71c01fe4f3042e38e70cfc84e95ecfe8f0a4556e2536b0efe6d300168a9
+PKG_HASH:=624931768a3f3b3875e84c18b4d894bb828a0c1ec9d53b8ba24696fb2bfff87d
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_BUILD_PARALLEL:=1
 
