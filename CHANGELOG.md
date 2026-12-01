@@ -42,6 +42,25 @@
 
 <!-- generated-release-sections -->
 
+## [0.0.1-rc5] - 2026-12-01
+
+**Full Changelog**: https://github.com/zhuacloud/miniddns/compare/0.0.1-rc4...0.0.1-rc5
+
+### Fixed
+
+- fix: correct the event loop, netlink walk, lock file and Retry-After handling (def7e05)
+
+### Documentation
+
+- docs: specification v1.3.2 and v1.3.3 with the acceptance evidence (8c2d78b)
+- docs: record rc4 production verification of the v1.3.1 netlink fix (74eaa4e)
+
+### Internal
+
+- ci: enforce -Werror and run the namespace and musl-artifact gates (ced93eb)
+- test: add real-netlink event tests, the section 14.4 soak and the resource gates (e81974a)
+
+
 ## [0.0.1-rc4] - 2026-11-27
 
 **Full Changelog**: https://github.com/zhuacloud/miniddns/compare/0.0.1-rc3...0.0.1-rc4
