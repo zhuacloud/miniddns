@@ -8,6 +8,37 @@
 
 ## [Unreleased]
 
+_No unreleased changes: the changes that were listed here are part of
+0.0.1-rc5 and are kept in the curated section next to it._
+
+
+<!-- generated-release-sections -->
+
+## [0.0.1-rc5] - 2026-12-01
+
+**Full Changelog**: https://github.com/zhuacloud/miniddns/compare/0.0.1-rc4...0.0.1-rc5
+
+### Fixed
+
+- fix: correct the event loop, netlink walk, lock file and Retry-After handling (def7e05)
+
+### Documentation
+
+- docs: specification v1.3.2 and v1.3.3 with the acceptance evidence (8c2d78b)
+- docs: record rc4 production verification of the v1.3.1 netlink fix (74eaa4e)
+
+### Internal
+
+- ci: enforce -Werror and run the namespace and musl-artifact gates (ced93eb)
+- test: add real-netlink event tests, the section 14.4 soak and the resource gates (e81974a)
+
+
+## [0.0.1-rc5] — curated summary
+
+> Hand-written detail for the changes that the generated section above lists as
+> commits. Same convention as the `0.0.1-rc1 … rc4` block further down: `[Unreleased]`
+> only lists what no tag contains yet.
+
 ### Fixed
 
 - daemon: service timers (debounce deadline and hard cap, retry, fallback) before draining the netlink socket. A sustained event storm could previously keep the loop busy and starve all three.
@@ -38,27 +69,6 @@
 ### Documentation
 
 - docs: rc4 production verification of the v1.3.1 netlink fix recorded (per-cycle 10.4 ms, per-RA 0.2 ms, about 1.4 s CPU per 24 h projected on the production host); independent review of the v1.3.2 changes and its fixes.
-
-
-<!-- generated-release-sections -->
-
-## [0.0.1-rc5] - 2026-12-01
-
-**Full Changelog**: https://github.com/zhuacloud/miniddns/compare/0.0.1-rc4...0.0.1-rc5
-
-### Fixed
-
-- fix: correct the event loop, netlink walk, lock file and Retry-After handling (def7e05)
-
-### Documentation
-
-- docs: specification v1.3.2 and v1.3.3 with the acceptance evidence (8c2d78b)
-- docs: record rc4 production verification of the v1.3.1 netlink fix (74eaa4e)
-
-### Internal
-
-- ci: enforce -Werror and run the namespace and musl-artifact gates (ced93eb)
-- test: add real-netlink event tests, the section 14.4 soak and the resource gates (e81974a)
 
 
 ## [0.0.1-rc4] - 2026-11-27
